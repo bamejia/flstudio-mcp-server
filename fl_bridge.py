@@ -66,10 +66,40 @@ if "tempo_replies" not in globals():
     output_port = None
     input_port = None
 
+# loopMIDI is started automatically when its port is missing and it isn't running
+# (it restores its saved ports on launch). Override the path with LOOPMIDI_EXE.
+LOOPMIDI_EXE = os.environ.get("LOOPMIDI_EXE", r"C:\Program Files (x86)\Tobias Erichsen\loopMIDI\loopMIDI.exe")
+LOOPMIDI_WAIT = 10  # seconds to wait for the port after starting loopMIDI
+
+def loopmidi_running():
+    out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq loopMIDI.exe", "/NH"],
+                         capture_output=True, text=True, creationflags=subprocess.CREATE_NO_WINDOW).stdout
+    return "loopmidi.exe" in out.lower()
+
+def start_loopmidi():
+    """Start loopMIDI minimized without taking focus, detached so it outlives the server.
+    Returns True once the port exists (waits up to LOOPMIDI_WAIT s)."""
+    if loopmidi_running() or not Path(LOOPMIDI_EXE).exists():
+        return False
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 7  # SW_SHOWMINNOACTIVE
+    subprocess.Popen([LOOPMIDI_EXE], startupinfo=si, close_fds=True,
+                     creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+    end = time.time() + LOOPMIDI_WAIT
+    while time.time() < end:
+        if any(n.startswith(OUTPUT_PORT_NAME) for n in mido.get_output_names()):
+            return True
+        time.sleep(0.25)
+    return False
+
 def open_output_port():
     names = [n for n in mido.get_output_names() if n.startswith(OUTPUT_PORT_NAME)]
+    if not names and start_loopmidi():
+        names = [n for n in mido.get_output_names() if n.startswith(OUTPUT_PORT_NAME)]
     if not names:
-        raise IOError(f"No MIDI output named '{OUTPUT_PORT_NAME}'. Available outputs: {mido.get_output_names()}")
+        hint = "" if loopmidi_running() else f" loopMIDI isn't running and couldn't be started ({LOOPMIDI_EXE})."
+        raise IOError(f"No MIDI output named '{OUTPUT_PORT_NAME}'.{hint} Available outputs: {mido.get_output_names()}")
     return mido.open_output(names[0])
 
 def send(msg):
