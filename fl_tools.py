@@ -6,10 +6,12 @@ import collections
 import contextlib
 import difflib
 import inspect
+import json
 import queue
 import re
 import sys
 import time
+from pathlib import Path
 
 import mido
 from mido import Message
@@ -328,7 +330,7 @@ def read_notes(channel, pattern=None, new_notes=None, removed_notes=None):
     if (not set(note_steps) <= set(expected_steps)) if removed_notes else note_steps != expected_steps:
         warnings.append(f"{prep['channel_name']}: note start steps {note_steps} don't match the step grid "
                         f"{expected_steps}; the export may come from a different piano roll.")
-    return {"notes": notes, "removed": removed, "warnings": warnings}
+    return {"notes": notes, "removed": removed, "warnings": warnings, "ppq": ppq}
 
 def with_warnings(result, warnings):
     """Attach warnings only when there are any"""
@@ -412,17 +414,25 @@ def get_all_patterns(fields: list[str] | None = None):
     shaped, warnings = shape_patterns(data, fields, single_channel=False)
     return with_warnings(shaped, warnings)
 
-def get_notes(channel: str, pattern: str = ""):
+def get_notes(channel: str, pattern: str = "", out: str = ""):
     """
     Piano roll notes of a channel in a pattern: [{note, start, length}]; note = MIDI number
     (60 = C5 in FL), start/length in beats from the pattern start; velocity (0-127, default
     100), pan, release, fcut, fres, pitchofs, color, slide, porta, muted only when non-default.
     channel: name or its start, or channel rack index. pattern: number, or name or its
     start; empty = active pattern.
+    out: absolute path: write the notes there as JSON instead and return {notes: count, file}.
     FL comes to the front briefly; ExportNotes must be FL's last-run piano roll script.
     """
     read = read_notes(channel, pattern or None)
-    return with_warnings(read["notes"], read["warnings"])
+    if not out:
+        return with_warnings(read["notes"], read["warnings"])
+    path = Path(out)
+    if not path.is_absolute():
+        raise ValueError(f"out must be an absolute path, got {out!r}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(read["notes"], separators=(",", ":")), encoding="utf-8")
+    return with_warnings({"notes": len(read["notes"]), "file": str(path)}, read["warnings"])
 
 NOTE_KEYS = ("note", "start", "length", "velocity")
 NOTE_KEY_ALIASES = {"n": "note", "s": "start", "l": "length", "len": "length", "v": "velocity", "vel": "velocity"}
@@ -468,6 +478,83 @@ def remove_notes(channel: str, notes: list[dict | list[float]], pattern: str = "
     if return_notes:
         result["notes"] = read["notes"]
     return with_warnings(result, read["warnings"])
+
+def midi_file_notes(path, track):
+    """Notes of one track of a MIDI file as [{note, start, length, velocity}] (beats).
+    track: index (0 = first) or name (or its start, case-insensitive)."""
+    mid = mido.MidiFile(path)
+    names = [next((m.name for m in t if m.type == "track_name"), "") for t in mid.tracks]
+    if str(track).lstrip("-").isdigit():
+        index = int(track)
+    else:
+        index = next((i for i, n in enumerate(names) if n.lower().startswith(str(track).lower())), None)
+    if index is None or not 0 <= index < len(mid.tracks):
+        raise ValueError(f"No track {track!r} in {path}; tracks: {dict(enumerate(names))}")
+    tpb, t, on, notes = mid.ticks_per_beat, 0, {}, []
+    for m in mid.tracks[index]:
+        t += m.time
+        if m.type == "note_on" and m.velocity > 0:
+            on.setdefault((m.channel, m.note), []).append((t, m.velocity))
+        elif m.type in ("note_on", "note_off") and on.get((m.channel, m.note)):
+            s, v = on[(m.channel, m.note)].pop(0)
+            notes.append({"note": m.note, "start": s / tpb, "length": (t - s) / tpb, "velocity": v})
+    return notes
+
+def diff_notes(current, target, ppq):
+    """Which of FL's current notes to remove and target notes to add so the piano roll
+    matches target. Same note number, start and length within 1 FL tick, and velocity
+    count as unchanged. Returns (remove, add, kept)."""
+    tol = 1.01 / ppq
+    pool = {}
+    for n in current:
+        pool.setdefault(n["note"], []).append(n)
+    used, add = set(), []
+    for n in sorted(target, key=lambda n: n["start"]):
+        hit = next((c for c in pool.get(n["note"], []) if id(c) not in used
+                    and abs(c["start"] - n["start"]) <= tol and abs(c["length"] - n["length"]) <= tol
+                    and c.get("velocity", 100) == n["velocity"]), None)
+        if hit:
+            used.add(id(hit))
+        else:
+            add.append(n)
+    remove = [c for c in current if id(c) not in used]
+    # FL removes the first note with the same number and start (within a tick); if a kept
+    # note shares that spot it could go instead, so remove it too and add it back
+    spots = {(c["note"], round(c["start"] * ppq)) for c in remove}
+    clash = [c for c in current if id(c) in used and any((c["note"], round(c["start"] * ppq) + d) in spots
+                                                         for d in (-1, 0, 1))]
+    remove += clash
+    add += [{k: c.get(k, 100 if k == "velocity" else None) for k in NOTE_KEYS} for c in clash]
+    return remove, add, len(used) - len(clash)
+
+def replace_notes(channel: str, file: str, track: str = "0", pattern: str = ""):
+    """
+    Make a channel's piano roll match one track of a MIDI file: only the notes that differ
+    are removed/added (same note, start/length within 1 FL tick and velocity = unchanged).
+    file: absolute path to a .mid. track: index (0 = first) or name or its start.
+    channel, pattern: as get_notes. Returns {removed, added, kept, total}. undo() reverts.
+    FL comes to the front briefly (twice when something changes).
+    """
+    path = Path(file)
+    if not path.is_absolute() or not path.is_file():
+        raise ValueError(f"file must be an absolute path to an existing MIDI file, got {file!r}")
+    target = midi_file_notes(path, track)
+    current = read_notes(channel, pattern or None)
+    remove, add, kept = diff_notes(current["notes"], target, current["ppq"])
+    warnings = list(current["warnings"])
+    if not remove and not add:
+        return with_warnings({"removed": 0, "added": 0, "kept": kept, "total": len(current["notes"])}, warnings)
+    edited = read_notes(channel, pattern or None,
+                        new_notes=[{k: n[k] for k in NOTE_KEYS} for n in add],
+                        removed_notes=[{"note": n["note"], "start": n["start"]} for n in remove])
+    # The step-grid check is meant for small edits; here the result is checked against the file
+    warnings += [w for w in edited["warnings"] if w not in warnings and "step grid" not in w]
+    result = {"removed": edited["removed"], "added": len(add), "kept": kept, "total": len(edited["notes"])}
+    off_remove, off_add, _ = diff_notes(edited["notes"], target, edited["ppq"])
+    if off_remove or off_add:
+        warnings.append(f"FL doesn't fully match the file: {len(off_remove)} extra notes in FL, "
+                        f"{len(off_add)} file notes missing.")
+    return with_warnings(result, warnings)
 
 def move_history(steps, undo):
     """Undo (or redo) steps actions and return FL's "position/length" hint. The API
@@ -2124,7 +2211,7 @@ def after_reload():
 
 TOOLS = [
     list_midi_ports, play, pause, stop, record, change_tempo, get_tempo, get_fl_log,
-    get_pattern_names, get_channel_names, get_channel, get_pattern, get_all_patterns, get_notes, add_notes, remove_notes, undo, redo,
+    get_pattern_names, get_channel_names, get_channel, get_pattern, get_all_patterns, get_notes, add_notes, remove_notes, replace_notes, undo, redo,
     set_permissions, get_mixer_track, get_plugin_params, set_plugin_param, change_preset, set_channel, set_mixer_track,
     set_pattern, set_playlist_track, place_pattern, delete_clip, arrangement, record_automation, automation_clip,
     instrument_track, add_instrument, add_effect, send_melody, send_midi_note,
