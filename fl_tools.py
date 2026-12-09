@@ -1792,8 +1792,10 @@ def wait_for(read, done, timeout):
 # Plugins load the way FL's browser loads them. An instrument's .fst from the plugin
 # database, opened in FL, becomes a new channel. An effect's .fst opened that way always
 # goes to Master, so the browser is walked to it instead (Right opens a folder) and Enter
-# loads it into the selected mixer track's next free slot. The browser's "Plugin database"
-# is the user's folder only; FL's own folder has the .fst of every native plugin.
+# loads it into the active effect's slot (replacing it), else into the next free slot of
+# the selected channel's mixer track (not the selected mixer track; no channel selected:
+# nothing loads). The browser's "Plugin database" is the user's folder only (its Installed
+# folder has every plugin FL's plugin scan found); FL's own folder has every native's .fst.
 PLUGIN_KINDS = {"Generators": "instrument", "Effects": "effect"}
 MIXER_SLOTS = 10
 
@@ -1949,43 +1951,86 @@ def add_instrument(plugin: str, link: bool = False, track: bool = False):
     track = assign_free_mixer_track(str(index), warnings)
     return with_warnings({"channel": after[index], "mixer_track": track}, warnings)
 
-def add_effect(plugin: str, track: str):
+def effect_names(index):
+    """{slot: plugin} of a mixer track's effects"""
+    return {e["slot"]: e["plugin"] for e in fl_request("get_mixer_track", track=index)["effects"]}
+
+def channel_on_track(index, selected, warnings):
+    """A channel on mixer track index (the selected one first) for FL's browser to load an
+    effect through, and the track to route it back to when none was on it (then the
+    selected channel is routed there for the moment)"""
+    on_track = fl_request("channels_on", track=index)
+    if on_track:
+        return (selected if selected in on_track else on_track[0]), None
+    info = fl_request("get_channel", channel=selected, fields=["info"])
+    fl_request("set_channel", channel=selected, mixer_track=index)
+    warnings.append(f"No channel was on mixer track {index}, so {info['name']} was routed there for the "
+                    "moment (FL's browser loads onto the selected channel's track): 3 undo steps.")
+    return selected, info["mixer_track"]
+
+def focus_effect(index, slot):
+    """Make a mixer effect the active one (its window focused): FL's browser loads into its slot"""
+    effect = fl_request("active_effect", track=index, slot=slot)
+    time.sleep(0.3)
+    if effect["active"] != [index, slot] or not fl_request("active_effect")["focused"].startswith(effect["name"]):
+        raise FLStudioError(f"Couldn't focus the effect in mixer track {index}'s slot {slot}, so nothing was replaced.")
+
+def add_effect(plugin: str, track: str, slot: int | None = None):
     """
-    Add an effect from FL's plugin database to a mixer track's next free slot.
-    plugin: name or its start, e.g. "fruity filter". track: as get_mixer_track.
-    Returns the slot (0-9). FL comes to the front briefly, closes the focused effect's window
-    (else the new one would replace it) and leaves its browser at the plugin.
-    Only effects in your plugin database (FL's favorites) work.
+    Add an effect from FL's plugin database to a mixer track's next free slot, or replace the
+    effect in slot (0-9). plugin: name or its start, e.g. "fruity filter". track: as
+    get_mixer_track. Returns the slot. FL comes to the front briefly, closes the focused
+    effect's window and leaves its browser at the plugin. Adding selects a channel on that
+    mixer track for a moment; with none there, one is routed there and back (3 undo steps).
     """
     parts, _ = find_preset(plugin, "Effects")
     if not plugin_database_dirs()[0].joinpath(*parts).exists():
         # The user's plugin database is also their favorites menu, so nothing is copied into it
-        raise ValueError(f"{parts[-1][:-4]} isn't in your plugin database, the only place FL's browser "
-                         "shows effects: favorite it in FL (plugin menu > Add to plugin database) first.")
+        raise ValueError(f"{parts[-1][:-4]} isn't in your plugin database, the only one FL's browser "
+                         "shows: find it with FL's plugin manager (scan) or favorite it first.")
     data = fl_request("get_mixer_track", track=track)
-    index, used = data["index"], {e["slot"] for e in data["effects"]}
-    if len(used) >= MIXER_SLOTS:
+    index, used = data["index"], {e["slot"]: e["plugin"] for e in data["effects"]}
+    if slot is not None and slot not in used:
+        raise ValueError(f"Mixer track {index} has no effect in slot {slot}; leave slot out to add one.")
+    if slot is None and len(used) >= MIXER_SLOTS:
         raise ValueError(f"Mixer track {index} has no free effect slot.")
     warnings = []
     previous = fl_request("select", mixer_track=index)
+    channel = route_back = None
     try:
+        if slot is None:
+            channel, route_back = channel_on_track(index, previous["channel"], warnings)
+            fl_request("select", channel=channel)
+        before = (fl_request("undo_state")["hint"], used.get(slot))
         with fl_in_front(warnings):
             close_active_effects()
             fl_request("select", focus="browser")
             time.sleep(0.2)
-            # Reread the folders first: FL's browser keeps its folder list, and after some
-            # changes (seen after undoing plugin loads) Enter on a file there loads nothing
-            browser_keys(VK_CONTROL, VK_R)
-            time.sleep(1.5)
-            walk_browser(("Plugin database",) + parts)
+            try:
+                walk_browser(("Plugin database",) + parts)
+            except FLStudioError:
+                # FL's browser keeps its folder list: reread it (Ctrl+R) for files added since
+                browser_keys(VK_CONTROL, VK_R)
+                time.sleep(1.5)
+                walk_browser(("Plugin database",) + parts)
+            if slot is not None:
+                focus_effect(index, slot)
+                fl_request("select", focus="browser")
+                time.sleep(0.3)
             browser_keys(VK_RETURN)
-            data = wait_for(lambda: fl_request("get_mixer_track", track=index),
-                            lambda d: len(d["effects"]) > len(used), 15.0)
+            if slot is None:
+                after = wait_for(lambda: effect_names(index), lambda n: len(n) > len(used), 15.0)
+                new = [s for s in after if s not in used]
+            else:  # done once the undo history or the slot's plugin changes
+                after = wait_for(lambda: (fl_request("undo_state")["hint"], effect_names(index).get(slot)),
+                                 lambda state: state != before, 15.0)
+                new = [slot] if after != before else []
     finally:
-        fl_request("select", mixer_track=previous["mixer_track"])
-    new = [e["slot"] for e in data["effects"] if e["slot"] not in used]
+        if route_back is not None:
+            fl_request("set_channel", channel=channel, mixer_track=route_back)
+        fl_request("select", channel=previous["channel"], mixer_track=previous["mixer_track"])
     if not new:
-        raise FLStudioError(f"FL Studio didn't add {parts[-1][:-4]} within 15s.")
+        raise FLStudioError(f"FL Studio didn't load {parts[-1][:-4]} within 15s.")
     return with_warnings(new[0], warnings)
 
 # No API makes instrument tracks. A channel button's menu (right-click) ends its left column
