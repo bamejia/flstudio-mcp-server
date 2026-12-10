@@ -21,7 +21,8 @@ from fl_bridge import (CC_TEMPO_LSB, CC_TEMPO_MSB, CC_TEMPO_REPLY_LSB, CC_TEMPO_
                        VK_ESCAPE, VK_HOME, VK_L, VK_R, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP, FLStudioError,
                        ensure_listener, fl_in_front, fl_install_dir, child_windows, class_name, click, cursor_kept,
                        fl_log, fl_main_window, fl_request, focus_kept, foreground_class, hover, fl_top_window,
-                       fl_top_windows, fl_windows, open_in_fl, permissions, press_keys, require, run_export_notes,
+                       fl_still_in_front, fl_top_windows, fl_windows, open_in_fl, permissions, press_keys,
+                       require, run_export_notes,
                        save_permissions,
                        screen_colors, send, tempo_replies, type_text, uncovered, window_dpi, window_rect,
                        window_title)
@@ -1848,19 +1849,24 @@ def find_below(name, expected, check_current):
             return
     for _ in range(40):
         items = browser(move=25)["items"]
-        for i, (caption, _) in enumerate(items):
+        last = len(items) - 1  # where the selection is: at the bottom FL stops, so the last item repeats
+        while last and items[last] == items[last - 1]:
+            last -= 1
+        for i, (caption, _) in enumerate(items[:last + 1]):
             if caption.lower() == name.lower():
-                if i < len(items) - 1:
-                    browser(move=i + 1 - len(items))
+                if i < last:
+                    browser(move=i - last)
                 return
             if expected is not None and caption.lower() not in expected:
                 raise FLStudioError(f"Found {caption!r} in FL Studio's browser while looking for {name!r}.")
-        if items[-1] == items[-2]:
+        if last < len(items) - 1:
             break  # the bottom
     raise FLStudioError(f"Couldn't find {name!r} in FL Studio's browser.")
 
 def browser_keys(*vks):
-    """Press keys in FL's browser, only if it has keyboard focus (elsewhere Ctrl+R exports the song)"""
+    """Press keys in FL's browser, only if FL is still in front and the browser has keyboard focus
+    (elsewhere Ctrl+R exports the song)"""
+    fl_still_in_front()
     if browser()["focused"] != "Browser":
         raise FLStudioError("FL Studio's browser didn't get keyboard focus, so no keys were sent.")
     press_keys(*vks)
@@ -1886,11 +1892,22 @@ def walk_browser(path):
     else:
         raise FLStudioError("Couldn't reach the top of FL Studio's browser.")
     for depth, name in enumerate(path):
-        # An open folder's items follow it; pressing Right on one that's already open moves into it
         find_below(name, browser_names(path[1:depth]) if depth else None, check_current=depth > 0)
         if depth < len(path) - 1:
-            browser_keys(VK_RIGHT)
+            open_folder(browser_names(path[1:depth + 1]))
+
+def open_folder(names):
+    """Open the selected browser folder (Right key) and select its first item. names: what may
+    be in it. FL sometimes acts on the key late, so check that the next item is one of them;
+    Right is only pressed again while it isn't (on an open folder Right moves into it)."""
+    for _ in range(3):
+        browser_keys(VK_RIGHT)
+        for _ in range(8):
             time.sleep(0.15)
+            if browser(move=1)["items"][0][0].lower() in names:
+                return
+            browser(move=-1)
+    raise FLStudioError("Couldn't open a folder in FL Studio's browser.")
 
 def close_active_effects():
     """Close the focused mixer effect windows with Esc (FL in front): the browser loads into
@@ -1900,6 +1917,7 @@ def close_active_effects():
         if effect["active"] is None:
             return
         time.sleep(0.3)
+        fl_still_in_front()
         if not fl_request("active_effect")["focused"].startswith(effect["name"]):
             break  # its window didn't get focus: Esc would close something else
         press_keys(VK_ESCAPE)
@@ -1962,11 +1980,50 @@ def channel_on_track(index, selected, warnings):
     on_track = fl_request("channels_on", track=index)
     if on_track:
         return (selected if selected in on_track else on_track[0]), None
-    info = fl_request("get_channel", channel=selected, fields=["info"])
+    try:
+        info = fl_request("get_channel", channel=selected, fields=["info"])
+    except FLStudioError as error:
+        raise FLStudioError(f"FL's browser loads effects through a selected channel, and there's none to use: {error}") from error
     fl_request("set_channel", channel=selected, mixer_track=index)
     warnings.append(f"No channel was on mixer track {index}, so {info['name']} was routed there for the "
                     "moment (FL's browser loads onto the selected channel's track): 3 undo steps.")
     return selected, info["mixer_track"]
+
+def replace_effect(index, slot, same, warnings):
+    """Load the browser's selected effect over a mixer slot's (FL in front, the browser at the
+    file); False if nothing changed. same: the slot already holds that plugin."""
+    state = lambda: (fl_request("undo_state")["hint"], effect_names(index).get(slot))
+    before = state()
+    # Enter once loaded nothing here, so it's pressed again when nothing changed. Not for the
+    # same plugin: then only the undo history shows the load, and a full one may not
+    for wait in (15.0,) if same else (5.0, 10.0):
+        focus_effect(index, slot)
+        fl_request("select", focus="browser")
+        time.sleep(0.5)  # 0.3 s: Enter loaded nothing about 1 time in 8
+        browser_keys(VK_RETURN)
+        if wait_for(state, lambda s: s != before, wait) != before:
+            return True
+    if same:
+        warnings.append("FL's undo history didn't change, so the replacement couldn't be confirmed.")
+    return same
+
+def restore_after_load(previous, channel, route_back):
+    """Put back what add_effect changed: the channel's route, the mixer track selection and the
+    channel selection (only if it changed). Each on its own, so one failing doesn't skip the
+    others; returns their problems."""
+    steps = []
+    if route_back is not None:
+        steps.append(lambda: fl_request("set_channel", channel=channel, mixer_track=route_back))
+    steps.append(lambda: fl_request("select", mixer_track=previous["mixer_track"]))
+    if channel is not None and channel != previous["channel"]:
+        steps.append(lambda: fl_request("select", channel=previous["channel"]))
+    problems = []
+    for step in steps:
+        try:
+            step()
+        except FLStudioError as error:
+            problems.append(f"Couldn't put back the selection or routing: {error}")
+    return problems
 
 def focus_effect(index, slot):
     """Make a mixer effect the active one (its window focused): FL's browser loads into its slot"""
@@ -1994,14 +2051,11 @@ def add_effect(plugin: str, track: str, slot: int | None = None):
         raise ValueError(f"Mixer track {index} has no effect in slot {slot}; leave slot out to add one.")
     if slot is None and len(used) >= MIXER_SLOTS:
         raise ValueError(f"Mixer track {index} has no free effect slot.")
-    warnings = []
+    name = parts[-1][:-4]
+    warnings, problems = [], []
     previous = fl_request("select", mixer_track=index)
     channel = route_back = None
     try:
-        if slot is None:
-            channel, route_back = channel_on_track(index, previous["channel"], warnings)
-            fl_request("select", channel=channel)
-        before = (fl_request("undo_state")["hint"], used.get(slot))
         with fl_in_front(warnings):
             close_active_effects()
             fl_request("select", focus="browser")
@@ -2013,25 +2067,20 @@ def add_effect(plugin: str, track: str, slot: int | None = None):
                 browser_keys(VK_CONTROL, VK_R)
                 time.sleep(1.5)
                 walk_browser(("Plugin database",) + parts)
-            if slot is not None:
-                focus_effect(index, slot)
-                fl_request("select", focus="browser")
-                time.sleep(0.3)
-            browser_keys(VK_RETURN)
             if slot is None:
+                # Routed only now, so a failed walk leaves no routing undo steps behind
+                channel, route_back = channel_on_track(index, previous["channel"], warnings)
+                fl_request("select", channel=channel)
+                browser_keys(VK_RETURN)
                 after = wait_for(lambda: effect_names(index), lambda n: len(n) > len(used), 15.0)
                 new = [s for s in after if s not in used]
-            else:  # done once the undo history or the slot's plugin changes
-                after = wait_for(lambda: (fl_request("undo_state")["hint"], effect_names(index).get(slot)),
-                                 lambda state: state != before, 15.0)
-                new = [slot] if after != before else []
+            else:
+                new = [slot] if replace_effect(index, slot, used[slot].lower() == name.lower(), warnings) else []
     finally:
-        if route_back is not None:
-            fl_request("set_channel", channel=channel, mixer_track=route_back)
-        fl_request("select", channel=previous["channel"], mixer_track=previous["mixer_track"])
+        problems = restore_after_load(previous, channel, route_back)
     if not new:
-        raise FLStudioError(f"FL Studio didn't load {parts[-1][:-4]} within 15s.")
-    return with_warnings(new[0], warnings)
+        raise FLStudioError(f"FL Studio didn't load {name} within 15s." + "".join(f" {p}" for p in problems))
+    return with_warnings(new[0], warnings + problems)
 
 # No API makes instrument tracks. A channel button's menu (right-click) ends its left column
 # with "Assign to new instrument track", or "Unassign from instrument track" once linked; its

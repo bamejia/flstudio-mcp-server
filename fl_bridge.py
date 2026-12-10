@@ -647,6 +647,15 @@ def click(x, y, button="left", held=()):
             user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
     time.sleep(0.1)
 
+def fl_still_in_front():
+    """Raise if another window took the front from FL Studio (the user clicked elsewhere): keys
+    would go there. It isn't taken back, so the user's typing never lands in FL."""
+    _, handles = fl_main_window()
+    front = user32.GetForegroundWindow()
+    if front not in handles:
+        raise FLStudioError(f"{window_title(front)!r} took the front from FL Studio, so the tool stopped "
+                            "before sending more keys.")
+
 def fl_install_dir():
     return Path(window_process(fl_main_window()[0])[1]).parent
 
