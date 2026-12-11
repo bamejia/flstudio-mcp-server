@@ -26,7 +26,7 @@ from fl_bridge import (CC_TEMPO_LSB, CC_TEMPO_MSB, CC_TEMPO_REPLY_LSB, CC_TEMPO_
                        require, run_export_notes,
                        save_permissions, drag, monitor_rect, screen_grab,
                        screen_colors, send, tempo_replies, type_text, uncovered, window_dpi, window_rect,
-                       window_title)
+                       window_title, park_mouse)
 
 # Drum sound MIDI notes
 KICK = 36      # C1
@@ -1533,15 +1533,47 @@ def popups():
 
 UNDO_MARKER = "MCP automation clip"  # a named undo point before the tool's first change
 
-def undo_through(marker, limit=100):
-    """Undo back through a named undo point (request save_undo); returns the steps taken.
-    FL's history holds 100 entries, so its length can't count steps; its hint names each
-    undone one ("Undone: create automation clip")."""
-    for steps in range(1, limit + 1):
-        move_history(1, undo=True)
-        if fl_request("hint")["hint"] == f"Undone: {marker}":
-            return steps
-    raise FLStudioError(f"Couldn't find {marker!r} in FL's undo history.")
+UNDO_CAP = 100  # entries FL's undo history keeps
+
+def history_length(state):
+    """Entries in FL's undo history, from an undo_state reply (hint "position/length")"""
+    return int(state["hint"].split("/")[-1])
+
+def steps_since(start):
+    """Undo steps back through a named undo point (included), counted from FL's history length;
+    start: save_undo's reply. None if it can't tell: the history is full (its length stops
+    growing at 100) or something was undone."""
+    now = fl_request("undo_state")
+    if start["position"] == now["position"] == 0 and history_length(now) < UNDO_CAP:
+        return history_length(now) - history_length(start) + 1
+    return None
+
+def undo_through(marker, start, limit=UNDO_CAP):
+    """Undo back through a named undo point (start: save_undo's reply); returns the steps taken.
+    Counted from FL's history length while it can (steps_since); else FL's hint names each
+    undone entry ("Undone: <name>"), read with the mouse parked off FL, and the walk stops at a
+    hint that isn't an undo message or after limit steps: then everything is redone and it
+    raises (it never undoes past what it can see)."""
+    count = steps_since(start)
+    if count is not None and 1 <= count <= limit:
+        move_history(count, undo=True)
+        hint = fl_request("hint")["hint"]
+        if hint.startswith("Undone: ") and hint != f"Undone: {marker}":  # FL says it stopped elsewhere
+            move_history(count, undo=False)
+            raise FLStudioError(f"Undoing {count} step(s) didn't reach {marker!r} ({hint}); redone.")
+        return count
+    hint, steps = "", 0
+    with cursor_kept():
+        park_mouse()
+        for steps in range(1, limit + 1):
+            move_history(1, undo=True)
+            hint = fl_request("hint")["hint"]
+            if hint == f"Undone: {marker}":
+                return steps
+            if not hint.startswith("Undone: "):
+                break
+        move_history(steps, undo=False)
+    raise FLStudioError(f"Couldn't find {marker!r} in FL's undo history (FL's hint: {hint!r}); nothing undone.")
 
 def close_boxes():
     """Close FL popup menus and input boxes left open (FL refuses API calls while one is)"""
@@ -1581,7 +1613,7 @@ def last_tweaked_item(row):
     if wait_for(popups, lambda p: not p, 1.5):
         raise FLStudioError("FL's Last tweaked menu stayed open.")
 
-def insert_playlist_track(after, bar):
+def insert_playlist_track(after, bar, undo_start):
     """Insert an empty playlist track after one (Insert one, in the next track's menu, adds a
     track above that one); returns the new track's number"""
     with PlaylistMouse(after, bar) as view:
@@ -1599,8 +1631,10 @@ def insert_playlist_track(after, bar):
             time.sleep(0.05)
         wait_for(popups, lambda p: not p, 1.5)
     # The insert is the one undo entry after the marker
-    steps = undo_through(UNDO_MARKER)
-    move_history(steps, undo=False)
+    steps = steps_since(undo_start)
+    if steps is None:
+        steps = undo_through(UNDO_MARKER, undo_start, 4)
+        move_history(steps, undo=False)
     if steps != 2:
         raise FLStudioError("FL didn't insert a playlist track.")
     return below
@@ -1623,9 +1657,10 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
     to: playlist track (number or name) for the clip; the time range must be free there.
     after: instead, insert a new track after this one for it. end: the clip's end bar (default:
     the last point). name: rename the clip. Returns {"clip": name, "track": number, "undo": steps
-    that undo it all}; problems come back as warnings. FL comes to the front; FL windows over the
-    playlist hide for a moment; for close points the playlist zooms in, then back. The parameter is
-    left at the first value. On an error everything is undone.
+    that undo it all (None if FL's history couldn't tell)}; problems come back as warnings. FL
+    comes to the front; FL windows over the playlist hide for a moment; for close points the
+    playlist zooms in, then back. The parameter is left at the first value. On an error
+    everything is undone.
     """
     if bool(to) == bool(after):
         raise ValueError("Give either to (the playlist track for the clip) or after (a new track goes after it)")
@@ -1682,9 +1717,9 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
     names_before = collections.Counter(c["name"] for c in fl_request("get_channel_names"))
     selection = fl_request("song_state")["selection_beats"]
     tweaked = None
-    fl_request("save_undo", name=UNDO_MARKER)
+    undo_start = fl_request("save_undo", name=UNDO_MARKER)
     try:
-        target = insert_playlist_track(after, start_bar) if after else to
+        target = insert_playlist_track(after, start_bar, undo_start) if after else to
         with PlaylistMouse(target, start_bar) as view:
             scale = window_dpi(view.form) / 96
             top, bottom = view.row()
@@ -1936,7 +1971,10 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                 fl_request("tweak", param=param, value=clip[0][1], **args)  # left at the first value
             placed_on, warnings = view.track, view.warnings
     except Exception as error:
-        steps = undo_through(UNDO_MARKER)
+        try:
+            steps = undo_through(UNDO_MARKER, undo_start)
+        except FLStudioError as undo_error:
+            raise FLStudioError(f"{error} Then couldn't undo its steps: {undo_error}") from error
         if tweaked:
             fl_request("tweak", param=param, value=tweaked["before"], **args)
         if steps > 1:
@@ -1944,8 +1982,14 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
         raise
     # Count its undo steps (marker included), then redo them. A redone clip has FL's name again,
     # so rename it after (a rename isn't an undo entry)
-    steps = undo_through(UNDO_MARKER)
-    move_history(steps, undo=False)
+    steps = steps_since(undo_start)
+    if steps is None:
+        try:
+            steps = undo_through(UNDO_MARKER, undo_start)
+        except FLStudioError:
+            steps = None  # the clip stands; how many undo steps it took is unknown
+        else:
+            move_history(steps, undo=False)
     if name:
         fl_request("set_channel", channel=created, name=name)
         created = name
