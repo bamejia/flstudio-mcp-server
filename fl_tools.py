@@ -7,6 +7,7 @@ import contextlib
 import difflib
 import inspect
 import json
+import math
 import queue
 import re
 import sys
@@ -910,16 +911,64 @@ class PlaylistMouse:
         return text
 
     def x_of(self, ticks):
-        """The x of a time in the grid, from two times read on the ruler (once)"""
+        """The x of a time in the grid, from two times read on the ruler (once; FL animates zooms,
+        so until two reads agree)"""
         if not hasattr(self, "x_ticks"):
             left, top, right, _ = self.grid
             xs = (left + (right - left) * 0.1, right - (right - left) * 0.1)
-            read = [hint_ticks(self.hint(x, top + 8), self.ppq, self.ppb) for x in xs]
+            read = None
+            for _ in range(15):
+                again = [hint_ticks(self.hint(x, top + 8), self.ppq, self.ppb) for x in xs]
+                if again == read:
+                    break
+                read = again
+                time.sleep(0.1)
+            else:
+                raise FLStudioError("The playlist's view kept moving (zoom or scroll).")
             if None in read or read[0] == read[1]:
                 raise FLStudioError("Couldn't read the playlist's time scale from FL's hint bar.")
             self.x_ticks = (xs[0], read[0], (xs[1] - xs[0]) / (read[1] - read[0]))
         x0, t0, per_tick = self.x_ticks
         return x0 + (ticks - t0) * per_tick
+
+    def per_tick(self):
+        """Pixels per tick, read from the ruler again (after a zoom or scroll)"""
+        self.__dict__.pop("x_ticks", None)
+        self.x_of(0)
+        return self.x_ticks[2]
+
+    def zoom_in(self, ticks, px):
+        """Zoom in (FL's zoom steps, ZOOM_STEP each) until a span of ticks is at least px wide;
+        zoomed back out on exit. FL won't zoom out past where the whole song fits, so a view
+        that was further out comes back only that far (a warning)."""
+        before = now = self.per_tick()
+        zoomed, left = 0, None  # zoom steps taken; ticks at the view's left edge after them
+
+        def back():
+            if zoomed:
+                # FL zooms about the view's middle and won't show time before 0 (it zooms out less
+                # instead), so first scroll back to where zooming in left the view (unread: nothing
+                # has scrolled since)
+                if left is not None:
+                    fl_request("playlist_view", bar=math.ceil(left / self.ppb) + 1)
+                fl_request("playlist_view", zoom=-zoomed)
+                try:  # only a check: a failed read mustn't undo a finished clip
+                    off = abs(self.per_tick() / before - 1) > 0.02
+                except FLStudioError:
+                    off = True
+                if off:
+                    self.warnings.append("FL wouldn't zoom the playlist back out as far as it was "
+                                         "(it stops where the whole song fits).")
+        self.exits.callback(back)
+        while now * ticks < px:
+            if zoomed >= MAX_ZOOM:
+                raise FLStudioError("Couldn't zoom the playlist in far enough for points that close.")
+            steps = min(MAX_ZOOM - zoomed, max(1, math.ceil(math.log(px / (now * ticks), ZOOM_STEP))))
+            fl_request("playlist_view", zoom=steps)
+            zoomed, left = zoomed + steps, None
+            now = self.per_tick()
+            x0, t0, per_tick = self.x_ticks
+            left = t0 + (self.grid[0] - x0) / per_tick
 
     def row(self):
         """(top, bottom) y of the target track's row: scan the track names column for the
@@ -1459,6 +1508,9 @@ LAST_TWEAKED_ROW = 27  # the middle of its "Last tweaked" row, above its bottom 
 CREATE_CLIP_ROW = 134  # rows' middles below the Last tweaked submenu's top (100%)
 COPY_VALUE_ROW = 235
 SNAP_STEP = 8  # midi.Snap_* for a 16th step
+POINT_GAP = 8  # px at 100% scaling: points closer than this get the playlist zoomed in (their hints mix)
+ZOOM_STEP = 1.169  # one of FL's playlist zoom steps (ui.horZoom, Page Up/Down) scales it by this
+MAX_ZOOM = 30  # zoom steps
 
 def popups():
     return fl_top_windows("TQuickPopupMenuWindow")
@@ -1551,8 +1603,9 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
     to: playlist track (number or name) for the clip; the time range must be free there.
     after: instead, insert a new track after this one for it. end: the clip's end bar (default:
     the last point). name: rename the clip. Returns {"clip": name, "track": number, "undo": steps
-    that undo it all}. FL comes to the front; FL windows over the playlist hide for a moment; the
-    parameter is left at the first value. On an error everything is undone.
+    that undo it all}; problems come back as warnings. FL comes to the front; FL windows over the
+    playlist hide for a moment; for close points the playlist zooms in, then back. The parameter is
+    left at the first value. On an error everything is undone.
     """
     if bool(to) == bool(after):
         raise ValueError("Give either to (the playlist track for the clip) or after (a new track goes after it)")
@@ -1607,6 +1660,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
             scale = window_dpi(view.form) / 96
             top, bottom = view.row()
             head_y = top + round(3 * scale)
+            view.zoom_in(min(b[0] - a[0] for a, b in zip(clip, clip[1:])), POINT_GAP * scale)
 
             def x_at(ticks):
                 """x of a time, scrolling the playlist when it's out of view"""
@@ -1615,6 +1669,9 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                     fl_request("playlist_view", bar=max(1, ticks // ppb))
                     del view.x_ticks
                     x = view.x_of(ticks)
+                    if not view.grid[0] + 2 <= x <= view.grid[2] - 2:  # 2 bars wider than the playlist
+                        raise FLStudioError("The playlist is too narrow to show these points at this zoom; "
+                                            "make it wider.")
                 return round(x)
 
             head_x = x_at(start + min(end_ticks - start, ppq) // 2)
@@ -1759,7 +1816,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                         raise FLStudioError(f"Point {k}'s curve didn't change to hold.")
             if copied is not None:
                 fl_request("tweak", param=param, value=clip[0][1], **args)  # left at the first value
-            placed_on = view.track
+            placed_on, warnings = view.track, view.warnings
     except Exception as error:
         steps = undo_through(UNDO_MARKER)
         if tweaked:
@@ -1774,7 +1831,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
     if name:
         fl_request("set_channel", channel=created, name=name)
         created = name
-    return {"clip": created, "track": placed_on, "undo": steps}
+    return with_warnings({"clip": created, "track": placed_on, "undo": steps}, warnings)
 
 def wait_for(read, done, timeout):
     """Poll read() until done(value) or timeout; returns the last value. FL can be too busy
