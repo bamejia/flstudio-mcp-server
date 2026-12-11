@@ -830,7 +830,7 @@ def set_playlist_track(track: str, name: str | None = None, color: str | None = 
 # column the target track.
 HINT_TIME = re.compile(r"^(\d+):(\d+):(\d+)$")
 ROW_TOKEN = "@mcp-target@"
-TRACK_MODE = re.compile(r" \((\w+) track\)$")
+TRACK_MODE = re.compile(r" \((Instrument|Audio) track\)$")
 
 def track_hint(text):
     """(name, mode) from FL's hint over a playlist track's name: an instrument (or audio) track's
@@ -898,7 +898,11 @@ class PlaylistMouse:
         self.exits.close()
 
     def restore_name(self):
-        """The target track's own name again (rows can't be found by name after this)"""
+        """The target track's own name again while it has the token (rows can't be found by name
+        after this). A track linked to a channel since has the channel's name: renaming it would
+        rename the channel and its mixer track too."""
+        if fl_request("set_playlist_track", track=self.track)["name"] != ROW_TOKEN:
+            return
         default = self.name == f"Track {self.track}"
         fl_request("set_playlist_track", track=self.track, name="" if default else self.name)
 
@@ -988,15 +992,20 @@ class PlaylistMouse:
                 self.restore_name()
         return self.row_y
 
+    def token_y(self):
+        """A y in the target track's row (scan the names column down for the token); sets
+        self.mode from the hint there (track_hint)"""
+        _, top, _, bottom = self.grid
+        for y in range(top, bottom, 8):
+            name, self.mode = track_hint(self.hint(self.names_x, y))
+            if name == ROW_TOKEN:
+                return y
+        raise FLStudioError(f"Couldn't find playlist track {self.track}'s row.")
+
     def find_row(self):
         _, top, _, bottom = self.grid
         is_target = lambda y: track_hint(self.hint(self.names_x, y))[0] == ROW_TOKEN
-        y = top
-        while y < bottom and not is_target(y):
-            y += 8
-        if y >= bottom:
-            raise FLStudioError(f"Couldn't find playlist track {self.track}'s row.")
-        self.mode = track_hint(self.hint(self.names_x, y))[1]
+        y = self.token_y()
 
         def edge(inside, outside):
             while abs(inside - outside) > 1:
@@ -1542,11 +1551,9 @@ def history_length(state):
 def steps_since(start):
     """Undo steps back through a named undo point (included), counted from FL's history length;
     start: save_undo's reply. None if it can't tell: the history is full (its length stops
-    growing at 100) or something was undone."""
-    now = fl_request("undo_state")
-    if start["position"] == now["position"] == 0 and history_length(now) < UNDO_CAP:
-        return history_length(now) - history_length(start) + 1
-    return None
+    growing at 100) or something was undone (history_added)."""
+    added = history_added(start)
+    return None if added is None else added + 1
 
 def undo_through(marker, start, limit=UNDO_CAP):
     """Undo back through a named undo point (start: save_undo's reply); returns the steps taken.
@@ -1621,7 +1628,7 @@ def insert_playlist_track(after, bar, undo_start):
         below = view.track + 1
         name = fl_request("set_playlist_track", track=below)["name"]
         y = bottom + (bottom - top) // 2
-        if view.stable_hint(view.names_x, y) != name:
+        if track_hint(view.stable_hint(view.names_x, y))[0] != name:
             raise FLStudioError(f"Couldn't find playlist track {below}'s name below track {view.track}.")
         click(view.names_x, y, "right")
         if not wait_for(popups, bool, 1.5):
@@ -2316,12 +2323,45 @@ def add_effect(plugin: str, track: str, slot: int | None = None):
 INSTRUMENT_ACTIONS = {"": "assign", "a": "assign", "assign": "assign", "s": "separate", "sep": "separate",
                       "separate": "separate", "u": "separate", "unassign": "separate"}
 CHANNEL_BUTTON_X = 210  # the middle of the channel buttons, right of the rows' left edge (100%)
-MENU_ROW, MENU_PAD = 17.6, 3.2  # an FL popup menu's row height and its top + bottom border (px at 100%)
+LINK_MENU_ROW, LINK_MENU_PAD = 17.6, 3.2  # Use existing channel menu: row height, top + bottom border (px at 100%)
 VK_I, VK_T, VK_U = 0x49, 0x54, 0x55
 
 def linked(link):
-    """Whether an instrument_link reply shows an instrument track"""
+    """Whether an instrument_link reply has an instrument track's clues: a mixer track and
+    playlist tracks named like the channel (a plain track and an insert may merely share its
+    name: Ctrl+L names the insert after the channel; see linked_track)"""
     return link["mixer_track"] > 0 and link["mixer_name"] == link["name"] and bool(link["playlist_tracks"])
+
+def track_mode(track):
+    """A playlist track's mode from FL's hint over its name: "instrument", "audio" or None (mouse)"""
+    with PlaylistMouse(track, 1) as view:
+        try:
+            view.token_y()
+        finally:
+            view.restore_name()
+        return view.mode
+
+def clue_key(link):
+    return link["index"], link["name"], link["mixer_track"], link["mixer_name"], tuple(link["playlist_tracks"])
+
+def linked_track(link, seen):
+    """The playlist track a channel is linked to (its instrument or audio track), or None: of the
+    tracks its clues name (linked), the one FL's hint calls an instrument or audio track (mouse;
+    seen: {clue_key: answer}, kept across calls)"""
+    if not linked(link):
+        return None
+    key = clue_key(link)
+    if key not in seen:
+        seen[key] = next((t for t in link["playlist_tracks"] if track_mode(t)), None)
+    return seen[key]
+
+def history_added(start):
+    """Entries added to FL's undo history since an undo_state (or save_undo) reply; None if it
+    can't tell: the history is full (its length stops growing at UNDO_CAP) or something was undone"""
+    now = fl_request("undo_state")
+    if start["position"] == now["position"] == 0 and history_length(now) < UNDO_CAP:
+        return history_length(now) - history_length(start)
+    return None
 
 def restore_names(links, mixer_looks=()):
     """Give channels back the names they had, and mixer tracks (if given) their names and colors:
@@ -2346,12 +2386,14 @@ def route_to_free_mixer_track(index):
     fl_request("set_channel", channel=index, mixer_track=free)
     return free
 
-def link_on_track(before, track, links):
+def link_on_track(before, track, links, seen):
     """Make a playlist track the channel's instrument track from its menu (mouse): Track mode >
     Instrument track > Use existing channel. Returns (playlist track, undo steps: 2 when the
-    channel was first routed to a free mixer track)."""
-    unlinked = [link["index"] for link in links if not linked(link)]
-    routed = False
+    channel was first routed to a free mixer track). links: every channel's instrument_link
+    reply; seen: linked_track's answers. On an error its own changes are undone."""
+    unlinked = [link["index"] for link in links if linked_track(link, seen) is None]
+    start = fl_request("undo_state")
+    routed = pressed = False
     try:
         with PlaylistMouse(track, 1) as view:
             try:
@@ -2364,7 +2406,8 @@ def link_on_track(before, track, links):
                     route_to_free_mixer_track(before["index"])
                     routed = True
                 click(view.names_x, (top + bottom) // 2, "right")
-                menus = wait_for(popups, bool, 1.5)
+                if len(wait_for(popups, lambda p: len(p) == 1, 1.5)) != 1:
+                    raise FLStudioError(f"Playlist track {view.track}'s menu didn't open.")
                 for depth, key in enumerate((VK_T, VK_I, VK_U), 2):
                     press_keys(key)
                     menus = wait_for(popups, lambda p, depth=depth: len(p) == depth, 1.5)
@@ -2373,12 +2416,13 @@ def link_on_track(before, track, links):
                                             f"playlist track {view.track}'s menu.")
                 scale = window_dpi(menus[0]) / 96
                 _, menu_top, _, menu_bottom = window_rect(menus[0])  # the newest menu is in front
-                listed = round((menu_bottom - menu_top - MENU_PAD * scale) / (MENU_ROW * scale))
+                listed = round((menu_bottom - menu_top - LINK_MENU_PAD * scale) / (LINK_MENU_ROW * scale))
                 if listed != len(unlinked):
                     raise FLStudioError(f"FL lists {listed} channels to link, expected {len(unlinked)}.")
                 for _ in range(unlinked.index(before["index"]) + 1):
                     press_keys(VK_DOWN)
                     time.sleep(0.05)
+                pressed = True
                 press_keys(VK_RETURN)
                 wait_for(popups, lambda p: not p, 1.5)
                 if wait_for(lambda: fl_top_window("TMsgForm"), bool, 0.5):
@@ -2393,13 +2437,20 @@ def link_on_track(before, track, links):
         if view.track in after["playlist_tracks"]:
             return view.track, 1 + routed
         other = any(linked(a) != linked(b) for a, b in zip(links, fl_request("instrument_link")))
-        if other:
-            move_history(1, undo=True)
         raise FLStudioError(f"FL didn't link {before['name']} to playlist track {view.track}"
                             f"{' (it linked another channel: undone)' if other else ''}.")
-    except BaseException:
-        if routed:
-            move_history(1, undo=True)
+    except BaseException as error:
+        # Undo what it added: counted from FL's history; when that can't tell (full), the routing
+        # plus a link if any channel's clues changed after Enter
+        try:
+            made = history_added(start)
+            if made is None:
+                made = routed + (pressed and any(linked(a) != linked(b)
+                                                 for a, b in zip(links, fl_request("instrument_link"))))
+            if made:
+                move_history(made, undo=True)
+        except FLStudioError as undo_error:
+            raise FLStudioError(f"{error} Then couldn't undo its changes: {undo_error}") from error
         raise
 
 def channel_rack_rows():
@@ -2447,12 +2498,14 @@ def instrument_track(channel: str | list[str], action: str = "", track: str | li
     channel).
     channel: name, its start or index, or a list. action: assign (a, default) or separate (s):
     "Unassign from instrument track", the tracks get their default names back, routing stays.
-    track (assign): the playlist track to use, number or name (a list: one per channel); a
-    channel not alone on a mixer track is first routed to a free one (one more undo step).
-    Without it FL picks the first free playlist track and a free mixer track; then (and to
-    separate) the channel must show in the channel rack's filter group.
-    Returns {channel: {playlist_track, mixer_track}} (+ undo: 2 when routed first). FL comes to
-    the front; one undo step each.
+    track (assign): the playlist track to use, number or name (a list: one per channel), not an
+    instrument or audio track yet; a channel not alone on a mixer track is first routed to a
+    free one. Without it FL picks the first free playlist track and a free mixer track; then
+    (and to separate) the channel must show in the channel rack's filter group.
+    Returns {channel: {playlist_track, mixer_track}}; an entry also has "undo": 2 when it took
+    two undo steps (routed first; otherwise one each) or "note": "already linked" (nothing
+    done). A channel FL renames after its plugin gets its name back. FL comes to the front. On
+    an error everything is undone.
     """
     try:
         action = INSTRUMENT_ACTIONS[action.strip().lower()]
@@ -2465,31 +2518,33 @@ def instrument_track(channel: str | list[str], action: str = "", track: str | li
     if tracks and len(tracks) != len(names):
         raise ValueError(f"Give one track per channel ({len(names)} channels, {len(tracks)} tracks).")
     links, mixer_looks = fl_request("instrument_link"), fl_request("mixer_looks")
-    warnings, done, steps, result = [], 0, 0, {}
+    start = fl_request("undo_state")
+    warnings, done, steps, result, seen = [], 0, 0, {}, {}
     with fl_in_front(warnings), cursor_kept():
         previous = None
         try:
             for i, name in enumerate(names):
                 before = fl_request("instrument_link", channel=name)
                 target = fl_request("set_playlist_track", track=tracks[i])["track"] if tracks else None
-                if action == "assign" and linked(before):
-                    if target is not None and target not in before["playlist_tracks"]:
+                on = linked_track(before, seen)
+                if action == "assign" and on is not None:
+                    if target is not None and target != on:
                         raise ValueError(f"{before['name']} is already an instrument track (playlist track "
-                                         f"{before['playlist_tracks'][0]}): separate it first.")
-                    result[before["name"]] = {"playlist_track": target or before["playlist_tracks"][0],
-                                              "mixer_track": before["mixer_track"], "note": "already linked"}
+                                         f"{on}): separate it first.")
+                    result[before["name"]] = {"playlist_track": on, "mixer_track": before["mixer_track"],
+                                              "note": "already linked"}
                     continue
-                if action == "separate" and not linked(before):
-                    raise ValueError(f"{before['name']} isn't an instrument track (no playlist track and mixer "
-                                     "track named after it).")
+                if action == "separate" and on is None:
+                    raise ValueError(f"{before['name']} isn't an instrument track.")
                 if before["same_name"] > 1:
                     raise ValueError(f"Several channels are named {before['name']!r} (FL's hint shows only names): "
                                      "rename one first.")
                 if target is not None:
-                    target, taken = link_on_track(before, target, fl_request("instrument_link"))
+                    target, taken = link_on_track(before, target, fl_request("instrument_link"), seen)
                     done, steps = done + 1, steps + taken
                     restore_names(links)  # FL may have renamed the channel after its plugin
                     after = fl_request("instrument_link", channel=before["index"])
+                    seen[clue_key(after)] = target
                     result[after["name"]] = {"playlist_track": target, "mixer_track": after["mixer_track"],
                                              **({"undo": taken} if taken > 1 else {})}
                     continue
@@ -2535,9 +2590,15 @@ def instrument_track(channel: str | list[str], action: str = "", track: str | li
                                     f"({'undone' if added or removed else 'nothing changed'}).")
         except Exception as e:
             close_boxes()
-            if steps:
-                move_history(steps, undo=True)
-                restore_names(links, mixer_looks)
+            # Undo what's left: counted from FL's history when it can tell (a step undone on the
+            # way, or a full history, can't: then the steps counted for the channels done)
+            made = history_added(start)
+            made = steps if made is None else made
+            if made:
+                move_history(made, undo=True)
+            # Undo keeps names and mixer looks; a wrong link may have changed another channel's
+            restore_names(links, mixer_looks)
+            if made:
                 raise FLStudioError(f"{e} Undid the {done} channel(s) changed before it.") from e
             raise
         finally:
