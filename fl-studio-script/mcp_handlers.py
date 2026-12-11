@@ -862,13 +862,15 @@ def req_tweak(param, value, channel=None, track=None, slot=None):
 # the user allows it): these prepare the playlist and read FL's hint bar, which names
 # what's under the mouse, so each click is checked before and after.
 
-def req_playlist_view(bar=None, track=None, snap=None, pattern=None):
-    """Show and focus the playlist; scroll so bar is at its left edge and track at the top,
-    set the snap (midi.Snap_*) and the active pattern (the draw tool's clip). Returns what to
-    put back and the timing facts."""
+def req_playlist_view(bar=None, track=None, snap=None, pattern=None, zoom=None):
+    """Show and focus the playlist; zoom it in (zoom > 0) or out (< 0) by that many of FL's
+    steps; scroll so bar is at its left edge and track at the top, set the snap (midi.Snap_*)
+    and the active pattern (the draw tool's clip). Returns what to put back and the timing facts."""
     before = {"vis_bar": playlist.getVisTimeBar(), "snap": ui.getSnapMode(), "pattern": patterns.patternNumber()}
     ui.showWindow(midi.widPlaylist)
     ui.setFocused(midi.widPlaylist)
+    if zoom:
+        ui.horZoom(int(zoom))
     if bar is not None:
         ui.scrollWindow(midi.widPlaylist, int(bar), 1)
     if track is not None:
