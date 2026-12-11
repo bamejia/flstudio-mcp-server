@@ -24,7 +24,7 @@ from fl_bridge import (CC_TEMPO_LSB, CC_TEMPO_MSB, CC_TEMPO_REPLY_LSB, CC_TEMPO_
                        fl_log, fl_main_window, fl_request, focus_kept, foreground_class, hover, fl_top_window,
                        fl_still_in_front, fl_top_windows, fl_windows, open_in_fl, permissions, press_keys,
                        require, run_export_notes,
-                       save_permissions,
+                       save_permissions, drag, monitor_rect, screen_grab,
                        screen_colors, send, tempo_replies, type_text, uncovered, window_dpi, window_rect,
                        window_title)
 
@@ -1511,6 +1511,14 @@ SNAP_STEP = 8  # midi.Snap_* for a 16th step
 POINT_GAP = 8  # px at 100% scaling: points closer than this get the playlist zoomed in (their hints mix)
 ZOOM_STEP = 1.169  # one of FL's playlist zoom steps (ui.horZoom, Page Up/Down) scales it by this
 MAX_ZOOM = 30  # zoom steps
+# A segment's tension: drag its handle (halfway along, on the curve) up or down. FL's tension is
+# about time (> 0: fast first), so up raises it on a rise and lowers it on a fall. Measured at 125%:
+# a single curve is (1 - e^(-k x)) / (1 - e^(-k)) (x, y 0-1 along the segment), k = 0.0613 per px
+# dragged, up to K_MAX (tension 1) after ~225 px; right-click resets it to 0
+K_MAX = 13.8
+TENSION_PX = 180  # px dragged for tension 1, at 100% scaling
+TENSION_GAP = 24  # px (100%) a segment needs to tell its handle from its points
+CHECK_CURVES = True  # tests turn it off to look at what FL drew
 
 def popups():
     return fl_top_windows("TQuickPopupMenuWindow")
@@ -1596,10 +1604,14 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
     points in the playlist; mouse: only while the user allows it).
     What: as record_automation: param of a channel's plugin or a mixer track's effect (slot 0-9;
     "mix" = its mix level), or a mixer track's (no slot) "volume", "pan" or "sep".
-    points: [[bar, value, curve], ...] in time order. bar: as place_pattern, on 16th steps (3.25 =
-    bar 3 beat 2 in 4/4). value: 0-1 (pan/sep 0.5 = center), or display text for plugin params.
-    curve (optional): how it goes on to the next point: linear (default), hold (step), smooth,
-    single curve 2/3, double curve (2/3), half sine, stairs, smooth stairs, pulse, wave.
+    points: [[bar, value, curve, tension], ...] in time order. bar: as place_pattern, on 16th steps
+    (3.25 = bar 3 beat 2 in 4/4). value: 0-1 (pan/sep 0.5 = center), or display text for plugin
+    params. curve (optional): how it goes on to the next point: linear (default), hold (step),
+    smooth, single curve 2/3, double curve (2/3), half sine, stairs, smooth stairs, pulse, wave.
+    tension (optional): -1 to 1, FL's tension for that segment (0 default; not for hold). Linear:
+    > 0 changes fast first then eases into the next point, < 0 starts slow; 1 is FL's steepest.
+    Other curves: FL's own effect (stairs, pulse, wave: frequency). The last point's curve and
+    tension apply only past it (end). Points added by hand later take the last curve/tension set.
     to: playlist track (number or name) for the clip; the time range must be free there.
     after: instead, insert a new track after this one for it. end: the clip's end bar (default:
     the last point). name: rename the clip. Returns {"clip": name, "track": number, "undo": steps
@@ -1625,18 +1637,23 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
             raise ValueError(f"Bar {bar} isn't on a 16th step (e.g. 3.25 = bar 3 beat 2 in 4/4)")
         return round(ticks) * step
 
-    clip = []  # [ticks, 0-1 value, curve on to the next point (None: linear)]
+    clip = []  # [ticks, 0-1 value, curve on to the next point (None: linear), its tension]
     for point in points:
-        if not 2 <= len(point) <= 3:
-            raise ValueError("Each point is [bar, value] or [bar, value, curve]")
+        if not 2 <= len(point) <= 4:
+            raise ValueError("Each point is [bar, value], [bar, value, curve] or [bar, value, curve, tension]")
         value = resolve_value(point[1], param, args) if plugin_param else float(point[1])
         if not 0 <= value <= 1:
             raise ValueError("A value must be 0-1")
-        curve = str(point[2]).strip().lower() if len(point) > 2 else "linear"
+        curve = str(point[2]).strip().lower() if len(point) > 2 and point[2] not in (None, "") else "linear"
         curve = CURVE_ALIASES.get(curve, curve)
         if curve is not None and curve not in CURVES:
             raise ValueError(f"curve is one of linear, {', '.join(CURVES)}")
-        clip.append([bar_ticks(point[0]), value, curve])
+        tension = float(point[3]) if len(point) > 3 and point[3] is not None else 0.0
+        if not -1 <= tension <= 1:
+            raise ValueError("tension is -1 to 1")
+        if tension and curve == "hold":
+            raise ValueError("A hold segment has no tension")
+        clip.append([bar_ticks(point[0]), value, curve, tension])
     if not clip:
         raise ValueError("Give at least one point")
     if any(b[0] <= a[0] for a, b in zip(clip, clip[1:])):
@@ -1646,9 +1663,13 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
     if end_ticks <= start or end_ticks < clip[-1][0]:
         raise ValueError("The clip needs an end after its first point and not before its last (end, or a 2nd point)")
     if end_ticks > clip[-1][0]:
-        clip.append([end_ticks, clip[-1][1], None])
-    clip[-1][2] = None
+        clip.append([end_ticks, clip[-1][1], None, 0.0])
+    clip[-1][2:] = [None, 0.0]
     start_bar = start / ppb + 1
+    segments = list(zip(clip, clip[1:]))
+    # px per tick the playlist needs: points apart enough to tell, tension handles from their points
+    need = max([POINT_GAP / (b[0] - a[0]) for a, b in segments] +
+               [TENSION_GAP / (b[0] - a[0]) for a, b in segments if a[3]])
 
     names_before = collections.Counter(c["name"] for c in fl_request("get_channel_names"))
     selection = fl_request("song_state")["selection_beats"]
@@ -1660,7 +1681,14 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
             scale = window_dpi(view.form) / 96
             top, bottom = view.row()
             head_y = top + round(3 * scale)
-            view.zoom_in(min(b[0] - a[0] for a, b in zip(clip, clip[1:])), POINT_GAP * scale)
+            # FL's undo history holds 100 entries; past that the marker (and the undo) is lost.
+            # Entries: tweak, create, Shift+C, a Shift+Down per track, 4 resets, then per point
+            entries = (3 + view.track - 1 + (4 if len(clip) > 2 else 0) + (len(clip) - 2) + len(clip)
+                       + sum(1 for c in clip[:-1] if c[2]) + 2 * sum(1 for c in clip[:-1] if c[3]))
+            if entries > 95:
+                raise ValueError(f"Too many points for FL's undo history (about {entries} steps, 95 at most): "
+                                 "split them into more clips.")
+            view.zoom_in(1, need * scale)
 
             def x_at(ticks):
                 """x of a time, scrolling the playlist when it's out of view"""
@@ -1678,7 +1706,12 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
             if to:  # over any clip's header the hint is "start for length", over the grid a time
                 spacing = max(step, (end_ticks - start) // 64)
                 for ticks in range(start, end_ticks, spacing):
-                    shown = view.stable_hint(x_at(ticks + step // 2), head_y)
+                    x = x_at(ticks + step // 2)
+                    for _ in range(3):  # FL can show a passing status ("Finalizing") for a moment
+                        shown = view.stable_hint(x, head_y)
+                        if hint_ticks(shown, ppq, ppb) is not None or " for " in shown:
+                            break
+                        time.sleep(0.4)
                     if hint_ticks(shown, ppq, ppb) is None:
                         raise FLStudioError(f"Track {view.track} isn't free at {tick_text(ticks, ppq, ppb)} "
                                             f"(FL's hint: {shown!r}); nothing made.")
@@ -1745,12 +1778,55 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                     raise FLStudioError("The point's menu didn't open.")
                 time.sleep(0.1)
 
+            def choose_curve(k, curve):
+                """In point k's open menu choose a curve (Home lands on Delete, then CURVES)"""
+                for vk in [VK_HOME] + [VK_DOWN] * (CURVES.index(curve) + 1) + [VK_RETURN]:
+                    press_keys(vk)
+                    time.sleep(0.05)
+                if wait_for(popups, lambda p: not p, 1.5):
+                    raise FLStudioError(f"The point's menu stayed open setting point {k}'s curve.")
+
+            def handle_y(k, x, guess):
+                """y of the tension handle of the segment ending at point k (by its hint, ~18 px
+                tall at 125%), searched out from guess across the track's row"""
+                want = f"Point {k - 1} to {k} tension"
+                guess = min(max(guess, top + 2), bottom - 1)
+                for d in range(0, bottom - top, max(1, round(7 * scale))):
+                    for y in dict.fromkeys((guess - d, guess + d)):
+                        if top + 2 <= y <= bottom - 1 and view.stable_hint(x, y) == want:
+                            return y
+                raise FLStudioError(f"Couldn't find the tension handle between points {k - 1} and {k}.")
+
+            def line_y(x):
+                """y of the clip's line at x: the mean of the brightest pixels down the body"""
+                ys = range(int(body_top) - 1, int(body_bottom) + 2)
+                for y in (ys[0], ys[len(ys) // 2], ys[-1]):
+                    view.clear(x, y)
+                color = screen_grab(x, ys[0], x + 1, ys[-1] + 1)
+                light = {y: sum(color(x, y)) for y in ys}
+                bright = [y for y in ys if light[y] >= max(light.values()) * 0.8]
+                return sum(bright) / len(bright)
+
+            # A point FL adds takes the curve and the tension last changed, in any clip (choosing
+            # the curve a point already has doesn't count). So on the clip's one segment first:
+            # its end point to hold, then single curve (FL's default, linear); its tension up a
+            # little, then reset (right-click the handle: no menu)
+            level = tweaked["after"]  # FL's own value (a stepped parameter rounds)
+            if len(clip) > 2:
+                for curve in ("hold", "single curve"):
+                    point_menu(x_at(end_ticks), y_of(level), point_hint(2, 2, end_ticks))
+                    choose_curve(2, curve)
+                x = x_at((start + end_ticks) // 2)
+                y = handle_y(2, x, y_of(level))
+                drag(x, y, y - round(10 * scale))
+                click(x, handle_y(2, x, y), "right")
+                time.sleep(0.2)
+
             # Add the points between the ends, while the line is still flat. A segment's tension
             # handle sits on the line halfway along it, where an evenly spaced point would go, so
             # click off the line: the point still lands on it
-            level = tweaked["after"]  # FL's own value (a stepped parameter rounds)
             n = 2
-            for k, (ticks, _, _) in enumerate(clip[1:-1], start=2):
+            for k, (ticks, *_) in enumerate(clip[1:-1], start=2):
                 x, y = x_at(ticks), y_of(level)
                 off = y_of(level - 0.35 if level > 0.5 else level + 0.35)
                 view.clear(x, off)
@@ -1767,7 +1843,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
             # Paste value (the point menu's item above Type in value)
             typed = view.stable_hint(x_at(start), y_of(level)).startswith("Point ")
             copied, pasted = None, set()  # Paste value also makes a point's curve hold
-            for k, (ticks, value, _) in enumerate(clip, start=1):
+            for k, (ticks, value, *_) in enumerate(clip, start=1):
                 if abs(value - level) < 1e-6:
                     continue
                 x = x_at(ticks)
@@ -1797,23 +1873,57 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                 if not on_point(shown, point_hint(k, n, ticks)):
                     raise FLStudioError(f"Point {k} didn't take the value {value_text(value)} (FL's hint: {shown!r}).")
 
-            # Their curves: a point's curve is the segment ending at it
+            # Their curves: a point's curve is the segment ending at it (Paste value made it hold)
             for k in range(2, n + 1):
                 curve = clip[k - 2][2] or ("single curve" if k in pasted else None)  # FL's default
                 if curve is None:
                     continue
                 ticks, value = clip[k - 1][:2]
                 point_menu(x_at(ticks), y_of(value), point_hint(k, n, ticks))
-                for vk in [VK_HOME] + [VK_DOWN] * (CURVES.index(curve) + 1) + [VK_RETURN]:
-                    press_keys(vk)
-                    time.sleep(0.05)
-                if wait_for(popups, lambda p: not p, 1.5):
-                    raise FLStudioError(f"The point's menu stayed open setting point {k}'s curve.")
+                choose_curve(k, curve)
                 if curve == "hold":  # a held segment has no tension handle halfway
                     middle = (clip[k - 2][0] + ticks) // 2
                     shown = view.stable_hint(x_at(middle), y_of(clip[k - 2][1]))
                     if "tension" in shown:
                         raise FLStudioError(f"Point {k}'s curve didn't change to hold.")
+
+            # Their tensions, from 0: drag each handle up or down (in pieces where the screen's edge
+            # is nearer); it moves along with the curve
+            for k in range(2, n + 1):
+                (t0, v0, _, tension), (t1, v1) = clip[k - 2], clip[k - 1][:2]
+                if not tension:
+                    continue
+                x = x_at((t0 + t1) // 2)
+                y = handle_y(k, x, y_of((v0 + v1) / 2))
+                sign = -1 if (tension > 0) == (v1 >= v0) else 1  # -1: up
+                _, low, _, high = monitor_rect(x, y)
+                left = round(abs(tension) * TENSION_PX * scale)
+                while left > 0:
+                    room = y - low - 2 if sign < 0 else high - 3 - y
+                    if room < 5:
+                        raise FLStudioError(f"No room on screen to drag the tension between points {k - 1} and {k}.")
+                    move = min(left, room)
+                    drag(x, y, y + sign * move)
+                    left -= move
+                    if left:
+                        y = handle_y(k, x, y)
+
+            # Check the linear and single curves FL drew: each one's middle (where its handle sits)
+            # is where its tension puts it. Not where a segment is too short or narrow to tell
+            per_tick = view.per_tick()
+            for k in range(2, n + 1 if CHECK_CURVES else 2):
+                (t0, v0, curve, tension), (t1, v1) = clip[k - 2], clip[k - 1][:2]
+                if (curve not in (None, "single curve") or abs(v1 - v0) * (body_bottom - body_top) < 8 * scale
+                        or (t1 - t0) * per_tick < TENSION_GAP * scale):
+                    continue
+                f = 1 / (1 + math.exp(-K_MAX * tension / 2))  # how far along it is halfway in time
+                x = x_at((t0 + t1) // 2)
+                view.hint(x, head_y)  # the mouse off the body, so nothing there is lit
+                seen, want = line_y(x), body_bottom - (v0 + (v1 - v0) * f) * (body_bottom - body_top)
+                if abs(seen - want) > 2.5 * scale:
+                    shape = "straight" if not tension else f"with tension {tension:g}"
+                    raise FLStudioError(f"FL didn't draw the curve from point {k - 1} to {k} {shape} "
+                                        f"(its middle is {seen - want:+.0f} px off).")
             if copied is not None:
                 fl_request("tweak", param=param, value=clip[0][1], **args)  # left at the first value
             placed_on, warnings = view.track, view.warnings

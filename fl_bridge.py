@@ -647,6 +647,38 @@ def click(x, y, button="left", held=()):
             user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
     time.sleep(0.1)
 
+def drag(x, y, to_y):
+    """Left-drag from (x, y) straight up or down to to_y, in small moves (FL follows each one)"""
+    require("mouse", "focus")
+    hover(x, y)
+    user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+    try:
+        time.sleep(0.1)
+        steps = max(2, abs(int(to_y) - int(y)) // 10)
+        for i in range(1, steps + 1):
+            user32.SetCursorPos(int(x), round(y + (to_y - y) * i / steps))
+            user32.mouse_event(MOUSEEVENTF_MOVE, 0, 0, 0, 0)
+            time.sleep(0.03)
+        time.sleep(0.05)
+    finally:
+        user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+    time.sleep(0.15)
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD)]
+
+user32.MonitorFromPoint.restype, user32.MonitorFromPoint.argtypes = ctypes.c_void_p, [wintypes.POINT, wintypes.DWORD]
+user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(MONITORINFO)]
+
+def monitor_rect(x, y):
+    """(left, top, right, bottom) of the monitor showing (x, y) (the nearest one): the mouse stops
+    at its edges"""
+    info = MONITORINFO(ctypes.sizeof(MONITORINFO))
+    user32.GetMonitorInfoW(user32.MonitorFromPoint(wintypes.POINT(int(x), int(y)), 2), ctypes.byref(info))
+    r = info.rcMonitor
+    return r.left, r.top, r.right, r.bottom
+
 def fl_still_in_front():
     """Raise if another window took the front from FL Studio (the user clicked elsewhere): keys
     would go there. It isn't taken back, so the user's typing never lands in FL."""
