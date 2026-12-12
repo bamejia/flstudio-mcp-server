@@ -1235,6 +1235,7 @@ def point_ticks(time_, ppq, ppb):
     """Ticks from the song start of a time: a bar number (1 = song start; decimals are parts of a
     bar, rounded to a tick) or FL's "bar:step:tick" text (16th steps from 1, ticks from 0)"""
     if isinstance(time_, str):
+        time_ = time_.strip().strip("\"'")  # an untyped tool argument can arrive with its JSON quotes
         match = TIME_TEXT.match(time_)
         if match:
             bar, step, tick = int(match[1]), int(match[2]), int(match[3] or 0)
