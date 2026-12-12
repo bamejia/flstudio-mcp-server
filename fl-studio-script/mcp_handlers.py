@@ -332,6 +332,26 @@ def req_channels_on(track):
     t = find_mixer_track(track)
     return [c for c in range(channels.channelCount(True)) if channels.getTargetFxTrack(c, True) == t]
 
+UI_KEYS = {"down": ui.down, "up": ui.up, "right": ui.right, "left": ui.left, "enter": ui.enter,
+           "escape": ui.escape}
+
+def req_ui(keys=(), close_menu=False, tool=None, node=None, hint=None):
+    """FL's keyboard API, in this order: keys (UI_KEYS names, each one key press to the open popup
+    menu or the focused window), close_menu (closes the open popup menu), tool (the playlist's
+    tool, midi.EETool_*), node (expands (1) or collapses (0) the browser's selected folder), hint
+    (the hint bar's text). Returns whether a popup menu is still open."""
+    for key in keys:
+        UI_KEYS[key]()
+    if close_menu and ui.isInPopupMenu():
+        ui.closeActivePopupMenu()
+    if tool is not None:
+        playlist.selectTool(int(tool))
+    if node is not None:
+        ui.toggleBrowserNode(int(node))
+    if hint is not None:
+        ui.setHintMsg(hint)
+    return bool(ui.isInPopupMenu())
+
 def req_browser(move=0, tab=None):
     """Move the browser's selection move items down (negative: up), after switching tab
     ("left"/"right") if given. Returns the tab's name (with tab) and [caption, file type]
@@ -945,6 +965,7 @@ REQUEST_HANDLERS = {
     "free_mixer_track": req_free_mixer_track,
     "mixer_looks": lambda: [[mixer.getTrackName(t), rgb(mixer.getTrackColor(t))] for t in range(last_mixer_track() + 1)],
     "browser": req_browser,
+    "ui": req_ui,
     "active_effect": req_active_effect,
     "channels_on": req_channels_on,
     "get_channel": req_get_channel,
