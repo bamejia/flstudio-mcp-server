@@ -26,7 +26,7 @@ from fl_bridge import (CC_TEMPO_LSB, CC_TEMPO_MSB, CC_TEMPO_REPLY_LSB, CC_TEMPO_
                        require, run_export_notes,
                        save_permissions, drag, monitor_rect, screen_grab,
                        screen_colors, send, tempo_replies, type_text, uncovered, window_dpi, window_rect,
-                       window_title, park_mouse)
+                       window_title, mouse_parked, fl_is_in_front)
 
 # Drum sound MIDI notes
 KICK = 36      # C1
@@ -278,6 +278,7 @@ def read_notes(channel, pattern=None, new_notes=None, removed_notes=None):
     """Export one channel's piano roll notes in a pattern (channel: name or global index),
     after removing removed_notes ({note, start}) and adding new_notes ({note, start,
     length, velocity}) if given. Returns {"notes", "removed", "warnings"}."""
+    require("focus")  # before any change, so a refusal leaves FL as it was
     prep = fl_request("prepare_piano_roll", channel=channel, pattern=pattern)
     debug_trail = []
 
@@ -1278,6 +1279,7 @@ def place_pattern(pattern: str, bar: float, track: str = "1"):
     Returns FL's "start for length" (bar:step:tick). FL comes to the front; FL windows over the
     playlist hide for a moment; selects the draw tool; the playlist snaps to steps meanwhile.
     """
+    require("mouse", "focus")  # before any change, so a refusal leaves FL as it was
     timing = fl_request("playlist_view")
     ticks = clip_ticks(bar, timing["ppq"], timing["ppb"])
     half_step = timing["ppq"] // 8
@@ -1314,6 +1316,7 @@ def delete_clip(bar: float, track: str):
     right-click with FL's draw tool. bar: a time inside the clip, as place_pattern. track:
     number or name. Returns the deleted clip's "start for length".
     """
+    require("mouse", "focus")  # before any change, so a refusal leaves FL as it was
     timing = fl_request("playlist_view")
     ticks = clip_ticks(bar, timing["ppq"], timing["ppb"])
     with PlaylistMouse(track, bar) as view:
@@ -1798,8 +1801,7 @@ def undo_through(marker, start, limit=UNDO_CAP):
             raise FLStudioError(f"Undoing {count} step(s) didn't reach {marker!r} ({hint}); redone.")
         return count
     hint, steps = "", 0
-    with cursor_kept():
-        park_mouse()
+    with mouse_parked():
         for steps in range(1, limit + 1):
             move_history(1, undo=True)
             hint = fl_request("hint")["hint"]
@@ -1815,10 +1817,14 @@ def close_boxes(boxes=("TNameEditForm",)):
     API, and FL refuses API calls while one is open) left open"""
     for attempt in range(6):
         if any(fl_top_window(cls) for cls in boxes):
+            if not fl_is_in_front():
+                return  # Escape would go to the window in front (maybe a game)
             press_keys(VK_ESCAPE)
         elif popups():
             fl_request("ui", close_menu=True)  # a closed menu's window may linger a moment
             if attempt >= 3:
+                if not fl_is_in_front():
+                    return
                 press_keys(VK_ESCAPE)  # the API didn't close it
         else:
             return
@@ -1988,6 +1994,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
     if track and slot is None:
         param = {"v": "volume", "vol": "volume", "p": "pan"}.get(param.lower(), param.lower())
     plugin_param = not (track and slot is None) and param != "mix"
+    require("mouse", "focus")  # before any change, so a refusal leaves FL as it was
     timing = fl_request("playlist_view")
     ppq, ppb = timing["ppq"], timing["ppb"]
     step = ppq // 4
@@ -2540,6 +2547,7 @@ def add_instrument(plugin: str, link: bool = False, track: bool = False):
     _, preset = find_preset(plugin, "Generators")
     before = [c["name"] for c in fl_request("get_channel_names")]
     warnings = []
+    require("focus", *(["mouse"] if track else []))  # before adding, so a refusal leaves FL as it was
     with focus_kept(warnings):
         open_in_fl(preset)
         after = wait_for(lambda: [c["name"] for c in fl_request("get_channel_names")],
@@ -2640,6 +2648,7 @@ def add_effect(plugin: str, track: str, slot: int | None = None):
         raise ValueError(f"Mixer track {index} has no free effect slot.")
     name = parts[-1][:-4]
     warnings, problems = [], []
+    require("focus")  # before any change, so a refusal leaves FL as it was
     previous = fl_request("select", mixer_track=index)
     channel = route_back = None
     try:
