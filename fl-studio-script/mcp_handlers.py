@@ -297,15 +297,22 @@ def req_instrument_link(channel):
             "playlist_tracks": [t for t in range(1, playlist.trackCount() + 1) if playlist.getTrackName(t) == name],
             "same_name": sum(channels.getChannelName(i, True) == name for i in range(channels.channelCount(True)))}
 
-def req_active_effect(focus=False):
+def req_active_effect(focus=False, track=None, slot=None):
     """The mixer effect whose window has focus ([track, slot], its name) or None, and the
     focused FL window's caption; focus brings that effect's window to the front (to close it
-    with Esc: browser loads replace the active effect)"""
+    with Esc: browser loads replace the active effect), or the given track and slot's"""
+    if track is not None:
+        mixer.focusEditor(find_mixer_track(track), slot)
     active = mixer.getActiveEffectIndex()
     if active is not None and focus:
         mixer.focusEditor(*active)
     return {"active": active, "name": plugins.getPluginName(*active, True) if active is not None else None,
             "focused": ui.getFocusedFormCaption()}
+
+def req_channels_on(track):
+    """Indices of the channels routed to a mixer track"""
+    t = find_mixer_track(track)
+    return [c for c in range(channels.channelCount(True)) if channels.getTargetFxTrack(c, True) == t]
 
 def req_browser(move=0, tab=None):
     """Move the browser's selection move items down (negative: up), after switching tab
@@ -917,6 +924,7 @@ REQUEST_HANDLERS = {
     "instrument_link": req_instrument_link,
     "browser": req_browser,
     "active_effect": req_active_effect,
+    "channels_on": req_channels_on,
     "get_channel": req_get_channel,
     "prepare_piano_roll": req_prepare_piano_roll,
     "piano_roll_step": req_piano_roll_step,
