@@ -286,16 +286,34 @@ def req_select(channel=None, mixer_track=None, focus=None):
         mixer.setTrackNumber(find_mixer_track(mixer_track), getattr(midi, "curfxScrollToMakeVisible", 1))
     return previous
 
-def req_instrument_link(channel):
-    """A channel's instrument-track clues: FL names a playlist track and the channel's mixer
-    track after the channel when it links them, and gives both their default names back when
-    it unlinks them (no API tells)"""
-    c = find_channel(channel)
+def instrument_clues(c, track_names):
     name = channels.getChannelName(c, True)
     track = channels.getTargetFxTrack(c, True)
     return {"index": c, "name": name, "mixer_track": track, "mixer_name": mixer.getTrackName(track),
-            "playlist_tracks": [t for t in range(1, playlist.trackCount() + 1) if playlist.getTrackName(t) == name],
-            "same_name": sum(channels.getChannelName(i, True) == name for i in range(channels.channelCount(True)))}
+            "playlist_tracks": [t for t, n in enumerate(track_names, 1) if n == name]}
+
+def req_instrument_link(channel=None):
+    """A channel's instrument-track clues (every channel's without one): FL names a playlist
+    track and the channel's mixer track after the channel when it links them, and gives both
+    their default names back when it unlinks them (no API tells)"""
+    track_names = [playlist.getTrackName(t) for t in range(1, playlist.trackCount() + 1)]
+    names = [channels.getChannelName(c, True) for c in range(channels.channelCount(True))]
+    if channel is None:
+        return [instrument_clues(c, track_names) for c in range(len(names))]
+    c = find_channel(channel)
+    return dict(instrument_clues(c, track_names), same_name=names.count(names[c]))
+
+def req_free_mixer_track():
+    """The first insert with no channels routed to it, no effects, its default name and no
+    other insert sending to it; None if there's none"""
+    last = last_mixer_track()
+    used = {channels.getTargetFxTrack(c, True) for c in range(channels.channelCount(True))}
+    for t in range(1, last + 1):
+        if (t not in used and mixer.getTrackName(t) == f"Insert {t}"
+                and not any(plugins.isValid(t, s) for s in range(MIXER_SLOTS))
+                and not any(mixer.getRouteSendActive(s, t) for s in range(1, last + 1) if s != t)):
+            return t
+    return None
 
 def req_active_effect(focus=False, track=None, slot=None):
     """The mixer effect whose window has focus ([track, slot], its name) or None, and the
@@ -924,6 +942,8 @@ REQUEST_HANDLERS = {
     "get_mixer_track": req_get_mixer_track,
     "select": req_select,
     "instrument_link": req_instrument_link,
+    "free_mixer_track": req_free_mixer_track,
+    "mixer_looks": lambda: [[mixer.getTrackName(t), rgb(mixer.getTrackColor(t))] for t in range(last_mixer_track() + 1)],
     "browser": req_browser,
     "active_effect": req_active_effect,
     "channels_on": req_channels_on,
