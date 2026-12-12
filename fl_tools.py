@@ -770,8 +770,8 @@ def set_channel(channel: str, name: str | None = None, color: str | None = None,
     """
     Change a channel; give only what to change. channel: as get_channel.
     color: "#RRGGBB". volume: 0-1 fader, or db in dB. pan: -1..1.
-    track: mixer track to route it to (as get_mixer_track), or "free": FL's Ctrl+L, to a free
-    track named after the channel (FL comes to the front briefly).
+    track: mixer track to route it to (as get_mixer_track), or "free": as FL's Ctrl+L, to a free
+    track named and colored after the channel.
     Returns the changed values as FL now has them (one value bare).
     """
     warnings = []
@@ -837,7 +837,16 @@ def track_hint(text):
     name is followed by " (Instrument track)" (mode "instrument"); mode None for a plain track"""
     found = TRACK_MODE.search(text)
     return (text[:found.start()], found.group(1).lower()) if found else (text, None)
+
 VK_P = 0x50  # the playlist's draw tool
+EETOOL_PENCIL = 0  # midi.EETool_Pencil
+
+def draw_tool():
+    """The playlist's draw tool: FL's API (playlist.selectTool), the P key where it fails"""
+    try:
+        fl_request("ui", tool=EETOOL_PENCIL)
+    except FLStudioError:
+        press_keys(VK_P)
 
 def hint_ticks(text, ppq, ppb):
     """Ticks from the song start for a hint like "21:12:05" (bar:16th step:tick), else None"""
@@ -887,8 +896,8 @@ class PlaylistMouse:
             self.ppq, self.ppb = view["ppq"], view["ppb"]
             self.form, self.grid, self.names_x = playlist_layout()
             self.clear = self.exits.enter_context(uncovered(self.form))
-            # A hint left from before (this track's name, say) would fool row(): show a fresh one
-            self.hint(self.grid[0] + 4, self.grid[1] + 8)
+            # A hint left from before (this track's name, say) would fool row(): clear it
+            fl_request("ui", hint="")
         except BaseException:
             self.exits.close()
             raise
@@ -1081,12 +1090,11 @@ def place_pattern(pattern: str, bar: float, track: str = "1"):
         if spot is None:
             raise FLStudioError(f"Track {view.track} has a clip at {tick_text(ticks, view.ppq, view.ppb)} "
                                 "or the time couldn't be found there; nothing placed.")
-        press_keys(VK_P)
-        time.sleep(0.1)
+        draw_tool()
         hover(spot, y)
         click(spot, y)
         time.sleep(0.2)
-        view.hint(spot, view.grid[1] + 8)  # off the clip, so the hint changes
+        fl_request("ui", hint="")  # so the next hover shows the new clip's hint
         placed = view.clip_at(spot + 2, y)
         if placed is None or placed[0] != ticks:
             if placed is not None:
@@ -1110,12 +1118,11 @@ def delete_clip(bar: float, track: str):
         if clip is None or not clip[0] <= ticks < clip[0] + clip[1]:
             raise FLStudioError(f"No clip covers {tick_text(ticks, view.ppq, view.ppb)} on track {view.track}; "
                                 "nothing deleted.")
-        press_keys(VK_P)
-        time.sleep(0.1)
+        draw_tool()
         hover(x, y)
         click(x, y, "right")
         time.sleep(0.2)
-        view.hint(x, view.grid[1] + 8)
+        fl_request("ui", hint="")
         if view.clip_at(x, y) == clip:
             raise FLStudioError("The clip is still there after the right-click.")
     return with_warnings(clip_text(clip, view.ppq, view.ppb), view.warnings)
@@ -1173,11 +1180,7 @@ class ArrangementMenu:
         self.exits.close()
 
     def close_popups(self):
-        for _ in range(3):
-            if not any(fl_top_window(cls) for cls in ("TQuickPopupMenuWindow", "TNameEditForm", "TMsgForm")):
-                return
-            press_keys(VK_ESCAPE)
-            time.sleep(0.2)
+        close_boxes(("TNameEditForm", "TMsgForm"))
 
     def hint(self, x, y):
         self.clear(x, y)
@@ -1189,7 +1192,7 @@ class ArrangementMenu:
         global arrangement_button_x
         left, top, right, bottom = self.caption
         y = (top + bottom) // 2
-        self.hint(left + 4, y)  # elsewhere first: the hint may still show a message
+        self.hint(left + 4, y)  # elsewhere first: a button's hint isn't rewritten for the same button
         if arrangement_button_x is not None and self.hint(arrangement_button_x, y) == ARRANGEMENT_BUTTON:
             return arrangement_button_x, y
         x, seen = left + 4, []  # the button is ~110 px wide at 125%
@@ -1252,12 +1255,26 @@ class ArrangementMenu:
     def state(self):
         """{"current": name, "index": its place in the menu, "count": arrangements}"""
         count, current = self.open()
-        title = window_title(self.box(VK_R, "TNameEditForm"))
+        if count > 1:
+            self.close_popups()
+            return {"current": current_arrangement(), "index": current, "count": count}
+        title = window_title(self.box(VK_R, "TNameEditForm"))  # no other to switch to: the Rename box
         self.close_popups()
         match = RENAME_TITLE.fullmatch(title)
         if match is None:
             raise FLStudioError(f"Unexpected rename box title {title!r}.")
         return {"current": match[1], "index": current, "count": count}
+
+def current_arrangement():
+    """The current arrangement's name: FL's hint names an arrangement after a switch to it, so
+    switch to a neighbor and back (needs two or more)"""
+    step = 1 if fl_request("arrangement_jog", step=1) is not None else -1
+    if step == -1 and fl_request("arrangement_jog", step=-1) is None:
+        raise FLStudioError("FL didn't switch arrangements.")
+    name = fl_request("arrangement_jog", step=-step)
+    if name is None:
+        raise FLStudioError("FL didn't switch back to the current arrangement.")
+    return name
 
 def jog_to(index, state):
     """Switch from state's current arrangement to the index-th, the shorter way round;
@@ -1401,7 +1418,7 @@ class RecordFilter:
 
     def ticked(self):
         """The ticked filter items, from the record button's hint"""
-        hover(*self.away)
+        hover(*self.away)  # elsewhere first: a toolbar button's hint isn't rewritten for the same button
         items = self.items_at(*self.button)
         if items is None:
             raise FLStudioError("FL's record button moved.")
@@ -1423,9 +1440,11 @@ class RecordFilter:
             raise FLStudioError(f"The menu that opened isn't the record button's as expected "
                                 f"({size[0]:.0f}x{size[1]:.0f}); nothing pressed.")
         time.sleep(0.2)
-        for vk in (VK_HOME,) + (VK_DOWN,) * RECORD_FILTER.index(item) + (VK_RETURN,):
-            press_keys(vk)
-            time.sleep(0.15)
+        press_keys(VK_HOME)  # Home and Enter: no API (ui.enter didn't pick in FL's menus)
+        time.sleep(0.15)
+        menu_keys(["down"] * RECORD_FILTER.index(item))
+        press_keys(VK_RETURN)
+        time.sleep(0.15)
         time.sleep(0.2)
         close_boxes()
         after = self.ticked()
@@ -1582,13 +1601,30 @@ def undo_through(marker, start, limit=UNDO_CAP):
         move_history(steps, undo=False)
     raise FLStudioError(f"Couldn't find {marker!r} in FL's undo history (FL's hint: {hint!r}); nothing undone.")
 
-def close_boxes():
-    """Close FL popup menus and input boxes left open (FL refuses API calls while one is)"""
-    for _ in range(4):
-        if not (popups() or fl_top_window("TNameEditForm")):
+def close_boxes(boxes=("TNameEditForm",)):
+    """Close FL's popup menu (API; Escape if that fails) and boxes of these classes (Escape: no
+    API, and FL refuses API calls while one is open) left open"""
+    for attempt in range(6):
+        if any(fl_top_window(cls) for cls in boxes):
+            press_keys(VK_ESCAPE)
+        elif popups():
+            fl_request("ui", close_menu=True)  # a closed menu's window may linger a moment
+            if attempt >= 3:
+                press_keys(VK_ESCAPE)  # the API didn't close it
+        else:
             return
-        press_keys(VK_ESCAPE)
         time.sleep(0.2)
+
+def menu_keys(keys):
+    """Arrow keys ("down", "up", "right", "left") to FL's open popup menu: API, the keys where it fails"""
+    if not keys:
+        return
+    try:
+        fl_request("ui", keys=list(keys))
+    except FLStudioError:
+        for key in keys:
+            press_keys({"down": VK_DOWN, "up": VK_UP, "right": VK_RIGHT, "left": 0x25}[key])
+            time.sleep(0.15)
 
 def value_text(value):
     return f"{value:.6f}".rstrip("0").rstrip(".") or "0"
@@ -1633,9 +1669,10 @@ def insert_playlist_track(after, bar, undo_start):
         click(view.names_x, y, "right")
         if not wait_for(popups, bool, 1.5):
             raise FLStudioError("The playlist track's menu didn't open.")
-        for vk in (VK_END, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN):  # Move down, ..., Insert one
-            press_keys(vk)
-            time.sleep(0.05)
+        press_keys(VK_END)  # End and Enter: no API
+        time.sleep(0.1)
+        menu_keys(["up"] * 4)  # Move down, ..., Insert one
+        press_keys(VK_RETURN)
         wait_for(popups, lambda p: not p, 1.5)
     # The insert is the one undo entry after the marker
     steps = steps_since(undo_start)
@@ -1830,9 +1867,10 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
 
             def choose_curve(k, curve):
                 """In point k's open menu choose a curve (Home lands on Delete, then CURVES)"""
-                for vk in [VK_HOME] + [VK_DOWN] * (CURVES.index(curve) + 1) + [VK_RETURN]:
-                    press_keys(vk)
-                    time.sleep(0.05)
+                press_keys(VK_HOME)  # Home and Enter: no API
+                time.sleep(0.1)
+                menu_keys(["down"] * (CURVES.index(curve) + 1))
+                press_keys(VK_RETURN)
                 if wait_for(popups, lambda p: not p, 1.5):
                     raise FLStudioError(f"The point's menu stayed open setting point {k}'s curve.")
 
@@ -1913,9 +1951,10 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                         last_tweaked_item(COPY_VALUE_ROW)
                         copied = value
                     point_menu(x, y_of(level), point_hint(k, n, ticks))
-                    for vk in (VK_END, VK_UP, VK_RETURN):
-                        press_keys(vk)
-                        time.sleep(0.05)
+                    press_keys(VK_END)  # End and Enter: no API
+                    time.sleep(0.1)
+                    menu_keys(["up"])
+                    press_keys(VK_RETURN)
                     if wait_for(popups, lambda p: not p, 1.5):
                         raise FLStudioError("The point's menu stayed open pasting its value.")
                     pasted.add(k)
@@ -2098,6 +2137,14 @@ def browser_keys(*vks):
     press_keys(*vks)
 
 
+def browser_enter():
+    """Enter in FL's browser (loads the selected file), through the API; same checks as browser_keys"""
+    fl_still_in_front()
+    if browser()["focused"] != "Browser":
+        raise FLStudioError("FL Studio's browser didn't get keyboard focus, so nothing was loaded.")
+    fl_request("ui", keys=["enter"])
+
+
 def walk_browser(path):
     """Select path (folders, then the file) in FL's browser, in the ALL tab, opening folders
     with the Right key. Expects FL in front with the browser focused."""
@@ -2123,11 +2170,14 @@ def walk_browser(path):
             open_folder(browser_names(path[1:depth + 1]))
 
 def open_folder(names):
-    """Open the selected browser folder (Right key) and select its first item. names: what may
-    be in it. FL sometimes acts on the key late, so check that the next item is one of them;
-    Right is only pressed again while it isn't (on an open folder Right moves into it)."""
-    for _ in range(3):
-        browser_keys(VK_RIGHT)
+    """Open the selected browser folder (API; then the Right key) and select its first item. names:
+    what may be in it. FL sometimes acts on the key late, so check that the next item is one of
+    them; Right is only pressed again while it isn't (on an open folder Right moves into it)."""
+    for attempt in range(3):
+        if attempt:
+            browser_keys(VK_RIGHT)
+        else:
+            fl_request("ui", node=1)
         for _ in range(8):
             time.sleep(0.15)
             if browser(move=1)["items"][0][0].lower() in names:
@@ -2146,17 +2196,27 @@ def close_active_effects():
         fl_still_in_front()
         if not fl_request("active_effect")["focused"].startswith(effect["name"]):
             break  # its window didn't get focus: Esc would close something else
-        press_keys(VK_ESCAPE)
+        fl_request("ui", keys=["escape"])
         time.sleep(0.3)
+        if fl_request("active_effect")["focused"].startswith(effect["name"]):
+            press_keys(VK_ESCAPE)  # the API's didn't close it
+            time.sleep(0.3)
     raise FLStudioError("Couldn't close the focused effect's window, so the new effect would replace it.")
 
 def assign_free_mixer_track(channel, warnings):
-    """FL's Ctrl+L on one channel; returns its new mixer track, or the one it already has alone
-    (Ctrl+L would move it to another)"""
-    info = fl_request("get_channel", channel=channel, fields=["info"])
+    """FL's Ctrl+L on one channel, through the API: routes it to the first free mixer track
+    (request free_mixer_track; one undo step) and names and colors that track after the channel,
+    as Ctrl+L does (an undo keeps the name and color, as with Ctrl+L). Returns the track, or the
+    one the channel already has alone. Ctrl+L itself only when no track is free by that test."""
+    info = fl_request("set_channel", channel=channel)
     before = info["mixer_track"]
     if before and fl_request("get_mixer_track", track=before)["channels"] == [info["name"]]:
         return before
+    free = fl_request("free_mixer_track")
+    if free is not None:
+        fl_request("set_channel", channel=channel, mixer_track=free)
+        fl_request("set_mixer_track", track=free, name=info["name"], color=info["color"])
+        return free
     with fl_in_front(warnings):
         previous = fl_request("select", channel=channel, focus="channel_rack")
         time.sleep(0.3)
@@ -2226,7 +2286,7 @@ def replace_effect(index, slot, same, warnings):
         focus_effect(index, slot)
         fl_request("select", focus="browser")
         time.sleep(0.5)  # 0.3 s: Enter loaded nothing about 1 time in 8
-        browser_keys(VK_RETURN)
+        browser_enter()
         if wait_for(state, lambda s: s != before, wait) != before:
             return True
     if same:
@@ -2297,7 +2357,7 @@ def add_effect(plugin: str, track: str, slot: int | None = None):
                 # Routed only now, so a failed walk leaves no routing undo steps behind
                 channel, route_back = channel_on_track(index, previous["channel"], warnings)
                 fl_request("select", channel=channel)
-                browser_keys(VK_RETURN)
+                browser_enter()
                 after = wait_for(lambda: effect_names(index), lambda n: len(n) > len(used), 15.0)
                 new = [s for s in after if s not in used]
             else:
@@ -2419,9 +2479,7 @@ def link_on_track(before, track, links, seen):
                 listed = round((menu_bottom - menu_top - LINK_MENU_PAD * scale) / (LINK_MENU_ROW * scale))
                 if listed != len(unlinked):
                     raise FLStudioError(f"FL lists {listed} channels to link, expected {len(unlinked)}.")
-                for _ in range(unlinked.index(before["index"]) + 1):
-                    press_keys(VK_DOWN)
-                    time.sleep(0.05)
+                menu_keys(["down"] * (unlinked.index(before["index"]) + 1))
                 pressed = True
                 press_keys(VK_RETURN)
                 wait_for(popups, lambda p: not p, 1.5)
@@ -2563,9 +2621,9 @@ def instrument_track(channel: str | list[str], action: str = "", track: str | li
                     menu = wait_for(popups, bool, 1.5)
                     if len(menu) != 1:
                         raise FLStudioError(f"{before['name']}'s channel menu didn't open.")
-                    for vk in (VK_HOME, VK_RIGHT, VK_UP):
-                        press_keys(vk)
-                        time.sleep(0.05)
+                    press_keys(VK_HOME)  # Home and Enter: no API
+                    time.sleep(0.1)
+                    menu_keys(["right", "up"])
                     # The lit row must be the left column's last (Delete... sits above it)
                     left, top, _, bottom = window_rect(menu[0])
                     lit, plain = screen_colors(left + 8 * scale, (bottom - 12 * scale, top + 34 * scale))
