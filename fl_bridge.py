@@ -550,6 +550,26 @@ def cursor_kept():
     finally:
         user32.SetCursorPos(point.x, point.y)
 
+def park_mouse():
+    """Move the mouse off FL's windows (the taskbar, else a screen corner FL doesn't cover): over
+    some of them (the mixer) FL keeps rewriting its hint. False if there's no such spot."""
+    if not permissions().get("mouse"):
+        return False
+    fl = {hwnd for hwnd, _ in fl_windows()}
+    width, height = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+    spots = [(width - 1, height - 1), (0, height - 1), (width - 1, 0), (0, 0)]
+    taskbar = user32.FindWindowW("Shell_TrayWnd", None)
+    if taskbar:
+        left, top, right, bottom = window_rect(taskbar)
+        spots.insert(0, (left + 2, (top + bottom) // 2))
+    for x, y in spots:
+        hwnd = user32.WindowFromPoint(wintypes.POINT(x, y))
+        if hwnd and user32.GetAncestor(hwnd, GA_ROOT) not in fl:
+            user32.SetCursorPos(x, y)
+            time.sleep(0.05)
+            return True
+    return False
+
 def hover(x, y):
     """Move the mouse to (x, y) with a real move event, so FL updates its hint for that spot"""
     require("mouse", "focus")
