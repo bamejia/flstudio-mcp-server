@@ -18,11 +18,8 @@ from collections import deque
 from ctypes import wintypes
 from pathlib import Path
 
-import comtypes
 import mido
-import psutil
 from mido import Message
-from pycaw.pycaw import AudioUtilities
 
 # Commands go to FL Studio on the loopMIDI port named "loopMIDI Port".
 # Windows appends an index to port names, so match by prefix.
@@ -302,18 +299,22 @@ kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD,
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
-def window_process(hwnd):
-    """(process id, program path) of the process that owns a window; path is '' if unknown"""
-    pid = wintypes.DWORD()
-    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    process = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+def process_path(pid):
+    """Program path of a process; '' if unknown (ended or not readable)"""
+    process = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not process:
-        return pid.value, ""
+        return ""
     path = ctypes.create_unicode_buffer(1024)
     size = wintypes.DWORD(1024)
     found = kernel32.QueryFullProcessImageNameW(process, 0, path, ctypes.byref(size))
     kernel32.CloseHandle(process)
-    return pid.value, path.value if found else ""
+    return path.value if found else ""
+
+def window_process(hwnd):
+    """(process id, program path) of the process that owns a window; path is '' if unknown"""
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value, process_path(pid.value)
 
 def is_fl_process(path):
     return path.lower().endswith("\\" + FL_PROCESS_NAME)
@@ -727,7 +728,8 @@ BROWSERS = {"msedge", "chrome", "firefox", "brave", "opera", "vivaldi"}
 VIDEO_PLAYERS = {"vlc", "mpc-hc", "mpc-hc64", "mpc-be", "mpc-be64", "mpv", "potplayer", "potplayermini",
                  "potplayermini64", "wmplayer", "microsoft.media.player", "plex", "video.ui", "kodi", "smplayer"}
 VIDEO_APPS = BROWSERS | VIDEO_PLAYERS
-FULL_SCREEN_OK_APPS = VIDEO_APPS | {FL_PROCESS_NAME.removesuffix(".exe"), "claude"}
+OWN_APPS = {FL_PROCESS_NAME.removesuffix(".exe"), "claude"}  # never what a guard protects
+FULL_SCREEN_OK_APPS = VIDEO_APPS | OWN_APPS
 QUNS_RUNNING_D3D_FULL_SCREEN = 3  # a game in exclusive full-screen mode
 DWMWA_CLOAKED = 14
 GWL_STYLE = -16
@@ -752,10 +754,9 @@ user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
 user32.GetLayeredWindowAttributes.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD),
                                               ctypes.POINTER(wintypes.BYTE), ctypes.POINTER(wintypes.DWORD)]
 
-def app_of(hwnd):
-    """(program name without extension, its extension) of a window's process, e.g.
-    ("League of Legends", ".exe"); the window title if the program can't be read. Store apps'
-    windows belong to ApplicationFrameHost, so the program of the window inside is used."""
+def app_path(hwnd):
+    """Program path of a window's process (empty if it can't be read). Store apps' windows belong to
+    ApplicationFrameHost, so the program of the window inside is used."""
     path = Path(window_process(hwnd)[1])
     if path.stem.lower() == "applicationframehost":
         inner = []
@@ -770,6 +771,12 @@ def app_of(hwnd):
 
         user32.EnumChildWindows(hwnd, find, 0)
         path = inner[0] if inner else path
+    return path
+
+def app_of(hwnd):
+    """(program name without extension, its extension) of a window's process (app_path), e.g.
+    ("League of Legends", ".exe"); the window title if the program can't be read"""
+    path = app_path(hwnd)
     return (path.stem, path.suffix.lower()) if path.stem else (window_title(hwnd) or "?", "")
 
 def fills_monitor(hwnd):
@@ -848,45 +855,55 @@ def refuse_if_full_screen():
 # --- Sound over what the user watches, hears or plays (user, 2026-12-12) ------------
 # Tools that make FL play sound refuse until the user says yes (their ok argument) while a
 # full-screen app is open on any monitor (videos too), or the window in front is a media player,
-# a game (in a game store's folder) or playing sound itself. FL Studio and Claude don't count.
+# a game (in a game store's folder; its launcher counts too: that only asks) or playing sound
+# itself. FL Studio and Claude (OWN_APPS) don't count.
 MEDIA_PLAYERS = VIDEO_PLAYERS | {"spotify", "applemusic", "itunes", "amazon music", "tidal", "deezer",
                                  "foobar2000", "aimp", "winamp", "musicbee"}
 GAME_FOLDERS = ("\\steamapps\\common\\", "\\epic games\\", "\\riot games\\", "\\xboxgames\\",
-                "\\gog games\\", "\\ea games\\", "\\ubisoft game launcher\\games\\")
-SOUND_OK_APPS = {FL_PROCESS_NAME.removesuffix(".exe"), "claude"}
+                "\\gog games\\", "\\gog galaxy\\games\\", "\\ea games\\",
+                "\\ubisoft game launcher\\games\\")
 AUDIO_SESSION_ACTIVE = 1  # AudioSessionStateActive: the session is playing
-COINIT_APARTMENTTHREADED = 0x2
+COINIT_MULTITHREADED = 0x0
 ole32 = ctypes.WinDLL("ole32")
+ole32.CoInitializeEx.restype, ole32.CoInitializeEx.argtypes = ctypes.c_long, [ctypes.c_void_p, wintypes.DWORD]
 
 def playing_apps():
     """Lowercase names of the programs playing sound now (audio sessions of the default output);
     any that can't be read are left out"""
-    ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)  # this thread may be new to COM (else a no-op)
+    # COM for this thread, multithreaded: the server's threads pump no window messages. A thread that
+    # already has COM keeps its kind (the call only adds a reference); comtypes' first import does the
+    # same with sys.coinit_flags.
+    ole32.CoInitializeEx(None, COINIT_MULTITHREADED)
+    sys.coinit_flags = COINIT_MULTITHREADED
+    import comtypes  # imported here: ~150 ms that start-up and the other tools needn't pay
+    from pycaw.pycaw import AudioUtilities
     try:
         sessions = AudioUtilities.GetAllSessions()
-    except comtypes.COMError:  # no output device
+    except (comtypes.COMError, OSError):  # no output device
         return set()
     names = set()
     for session in sessions:
         try:
-            if session.ProcessId and session.State == AUDIO_SESSION_ACTIVE:
-                names.add(Path(session.Process.name()).stem.lower())
-        except (comtypes.COMError, psutil.Error):
-            pass  # the session or its program just ended
+            path = process_path(session.ProcessId) if session.State == AUDIO_SESSION_ACTIVE else ""
+        except comtypes.COMError:
+            continue  # the session just ended
+        if path:
+            names.add(Path(path).stem.lower())
     return names
+
+def in_game_folder(path):
+    return any(folder in str(path).lower() for folder in GAME_FOLDERS)
 
 def sound_would_disturb():
     """Title (or program name) of what FL's sound would play over (see above), or None"""
     front = user32.GetForegroundWindow()
     if front:
-        name, _ = app_of(front)
-        program = name.lower()
-        if program not in SOUND_OK_APPS and (
-                program in MEDIA_PLAYERS
-                or any(folder in window_process(front)[1].lower() for folder in GAME_FOLDERS)
-                or program in playing_apps()):
-            return window_title(front).strip() or name
-    return full_screen_app(SOUND_OK_APPS)
+        path = app_path(front)
+        program = path.stem.lower()
+        if program not in OWN_APPS and (program in MEDIA_PLAYERS or in_game_folder(path)
+                                        or program in playing_apps()):
+            return window_title(front).strip() or path.stem
+    return full_screen_app(OWN_APPS)
 
 def ask_before_sound(ok):
     """Raise unless ok (the user said yes) or there's nothing for FL's sound to play over"""

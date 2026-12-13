@@ -68,8 +68,8 @@ def play(mode: str = "", beat: float | None = None, ok: bool = False):
     mode: "p"/"pattern" or "s"/"song"; sets FL's PAT/SONG switch, which stays set.
     beat: jump to this beat from the pattern/song start, also while playing.
     Fails while record is on (play would record); record(False) turns it off.
-    ok: true only after the user said yes to sound now (it refuses while a game, video or music app
-    is in front or full screen).
+    ok: true only once the user agreed to sound now; else it refuses while a game, media or
+    sound-playing app is in front or anything is full screen.
     """
     args = {}
     if mode:
@@ -1708,8 +1708,8 @@ def record_automation(param: str, points: list[list], channel: str = "", track: 
     points: [[beat, value], ...], linear between; value 0-1, or display text for plugin params.
     FL's record filter is set to Automation only meanwhile and put back after (mouse; with
     mouse use off it stays as it is and must have Automation ticked).
-    ok: true only after the user said yes to sound now (it refuses while a game, video or music app
-    is in front or full screen).
+    ok: true only once the user agreed to sound now; else it refuses while a game, media or
+    sound-playing app is in front or anything is full screen.
     """
     if bool(channel) == bool(track):
         raise ValueError("Give either channel, or track (and slot)")
@@ -2997,8 +2997,8 @@ def send_melody(notes_data, ok: bool = False):
     """
     (Legacy; prefer add_notes.) Records notes by playing them over MIDI (plays sound): notes_data
     lines "note,velocity,length,position" (beats; 0.1 resolution; max 127).
-    ok: true only after the user said yes to sound now (it refuses while a game, video or music app
-    is in front or full screen).
+    ok: true only once the user agreed to sound now; else it refuses while a game, media or
+    sound-playing app is in front or anything is full screen.
     """
     # Parse the notes_data string into a list of note tuples
     notes = []
@@ -3074,12 +3074,13 @@ def send_melody(notes_data, ok: bool = False):
 
 def send_midi_note(note: int, velocity: int = 1, duration: float = 0.01, ok: bool = False):
     """
-    Send a MIDI note on to FL, then off after duration seconds (may play sound).
-    ok: true only after the user said yes to sound now (it refuses while a game, video or music app
-    is in front or full screen).
+    Send a MIDI note on to FL, then off after duration seconds (may play sound). Returns "sent".
+    ok: true only once the user agreed to sound now; else it refuses while a game, media or
+    sound-playing app is in front or anything is full screen.
     """
     ask_before_sound(ok)
     midi_note(note, velocity, duration)
+    return "sent"
 
 def midi_note(note, velocity=1, duration=0.01):
     """Send a MIDI note on, then off after duration seconds"""
