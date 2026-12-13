@@ -299,18 +299,22 @@ kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD,
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
-def window_process(hwnd):
-    """(process id, program path) of the process that owns a window; path is '' if unknown"""
-    pid = wintypes.DWORD()
-    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    process = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+def process_path(pid):
+    """Program path of a process; '' if unknown (ended or not readable)"""
+    process = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not process:
-        return pid.value, ""
+        return ""
     path = ctypes.create_unicode_buffer(1024)
     size = wintypes.DWORD(1024)
     found = kernel32.QueryFullProcessImageNameW(process, 0, path, ctypes.byref(size))
     kernel32.CloseHandle(process)
-    return pid.value, path.value if found else ""
+    return path.value if found else ""
+
+def window_process(hwnd):
+    """(process id, program path) of the process that owns a window; path is '' if unknown"""
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value, process_path(pid.value)
 
 def is_fl_process(path):
     return path.lower().endswith("\\" + FL_PROCESS_NAME)
@@ -720,10 +724,12 @@ def monitor_rect(x, y):
 # Claude and screensavers. Same video list as ScreenState.VideoApps in
 # AI Scripts\Claude Scripts\claude-chat-tools.ps1: keep both in step.
 # Keys and clicks also go only to FL (require_fl_in_front), so a game that opens mid-tool gets none.
-VIDEO_APPS = {"msedge", "chrome", "firefox", "brave", "opera", "vivaldi", "vlc", "mpc-hc", "mpc-hc64",
-              "mpc-be", "mpc-be64", "mpv", "potplayer", "potplayermini", "potplayermini64", "wmplayer",
-              "microsoft.media.player", "plex", "video.ui", "kodi", "smplayer"}
-FULL_SCREEN_OK_APPS = VIDEO_APPS | {FL_PROCESS_NAME.removesuffix(".exe"), "claude"}
+BROWSERS = {"msedge", "chrome", "firefox", "brave", "opera", "vivaldi"}
+VIDEO_PLAYERS = {"vlc", "mpc-hc", "mpc-hc64", "mpc-be", "mpc-be64", "mpv", "potplayer", "potplayermini",
+                 "potplayermini64", "wmplayer", "microsoft.media.player", "plex", "video.ui", "kodi", "smplayer"}
+VIDEO_APPS = BROWSERS | VIDEO_PLAYERS
+OWN_APPS = {FL_PROCESS_NAME.removesuffix(".exe"), "claude"}  # never what a guard protects
+FULL_SCREEN_OK_APPS = VIDEO_APPS | OWN_APPS
 QUNS_RUNNING_D3D_FULL_SCREEN = 3  # a game in exclusive full-screen mode
 DWMWA_CLOAKED = 14
 GWL_STYLE = -16
@@ -748,10 +754,9 @@ user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
 user32.GetLayeredWindowAttributes.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD),
                                               ctypes.POINTER(wintypes.BYTE), ctypes.POINTER(wintypes.DWORD)]
 
-def app_of(hwnd):
-    """(program name without extension, its extension) of a window's process, e.g.
-    ("League of Legends", ".exe"); the window title if the program can't be read. Store apps'
-    windows belong to ApplicationFrameHost, so the program of the window inside is used."""
+def app_path(hwnd):
+    """Program path of a window's process (empty if it can't be read). Store apps' windows belong to
+    ApplicationFrameHost, so the program of the window inside is used."""
     path = Path(window_process(hwnd)[1])
     if path.stem.lower() == "applicationframehost":
         inner = []
@@ -766,6 +771,12 @@ def app_of(hwnd):
 
         user32.EnumChildWindows(hwnd, find, 0)
         path = inner[0] if inner else path
+    return path
+
+def app_of(hwnd):
+    """(program name without extension, its extension) of a window's process (app_path), e.g.
+    ("League of Legends", ".exe"); the window title if the program can't be read"""
+    path = app_path(hwnd)
     return (path.stem, path.suffix.lower()) if path.stem else (window_title(hwnd) or "?", "")
 
 def fills_monitor(hwnd):
@@ -802,17 +813,18 @@ def fills_monitor(hwnd):
     return (origin.x <= m.left and origin.y <= m.top
             and origin.x + client.right >= m.right and origin.y + client.bottom >= m.bottom)
 
-def full_screen_ok(name, extension):
-    return name.lower() in FULL_SCREEN_OK_APPS or extension == ".scr"  # .scr: a screensaver
+def full_screen_ok(name, extension, ok_apps):
+    return name.lower() in ok_apps or extension == ".scr"  # .scr: a screensaver
 
-def full_screen_app():
+def full_screen_app(ok_apps=FULL_SCREEN_OK_APPS):
     """Title (or program name) of a full-screen game or app open on any monitor (in front or
-    not), or None. Videos, FL Studio, Claude and screensavers don't count."""
+    not), or None. Programs in ok_apps (default: videos, FL Studio, Claude) and screensavers
+    don't count."""
     state = ctypes.c_int()
     if not shell32.SHQueryUserNotificationState(ctypes.byref(state)) and state.value == QUNS_RUNNING_D3D_FULL_SCREEN:
         front = user32.GetForegroundWindow()
         app = app_of(front) if front else None
-        if app and not full_screen_ok(*app):
+        if app and not full_screen_ok(*app, ok_apps):
             return window_title(front).strip() or app[0]
     found = []
 
@@ -820,7 +832,7 @@ def full_screen_app():
     def check(hwnd, _):
         if fills_monitor(hwnd):
             app = app_of(hwnd)
-            if not full_screen_ok(*app):
+            if not full_screen_ok(*app, ok_apps):
                 found.append(window_title(hwnd).strip() or app[0])
                 return False
         return True
@@ -839,6 +851,68 @@ def refuse_if_full_screen():
         raise FLStudioError(f"A full-screen app is open ({name}), so FL Studio can't come to the front or "
                             "use the mouse now. Try again once the user has closed or minimized it.")
     _no_full_screen_until = time.monotonic() + NO_FULL_SCREEN_FOR
+
+# --- Sound over what the user watches, hears or plays (user, 2026-12-12) ------------
+# Tools that make FL play sound refuse until the user says yes (their ok argument) while a
+# full-screen app is open on any monitor (videos too), or the window in front is a media player,
+# a game (in a game store's folder; its launcher counts too: that only asks) or playing sound
+# itself. FL Studio and Claude (OWN_APPS) don't count.
+MEDIA_PLAYERS = VIDEO_PLAYERS | {"spotify", "applemusic", "itunes", "amazon music", "tidal", "deezer",
+                                 "foobar2000", "aimp", "winamp", "musicbee"}
+GAME_FOLDERS = ("\\steamapps\\common\\", "\\epic games\\", "\\riot games\\", "\\xboxgames\\",
+                "\\gog games\\", "\\gog galaxy\\games\\", "\\ea games\\",
+                "\\ubisoft game launcher\\games\\")
+AUDIO_SESSION_ACTIVE = 1  # AudioSessionStateActive: the session is playing
+COINIT_MULTITHREADED = 0x0
+ole32 = ctypes.WinDLL("ole32")
+ole32.CoInitializeEx.restype, ole32.CoInitializeEx.argtypes = ctypes.c_long, [ctypes.c_void_p, wintypes.DWORD]
+
+def playing_apps():
+    """Lowercase names of the programs playing sound now (audio sessions of the default output);
+    any that can't be read are left out"""
+    # COM for this thread, multithreaded: the server's threads pump no window messages. A thread that
+    # already has COM keeps its kind (the call only adds a reference); comtypes' first import does the
+    # same with sys.coinit_flags.
+    ole32.CoInitializeEx(None, COINIT_MULTITHREADED)
+    sys.coinit_flags = COINIT_MULTITHREADED
+    import comtypes  # imported here: ~150 ms that start-up and the other tools needn't pay
+    from pycaw.pycaw import AudioUtilities
+    try:
+        sessions = AudioUtilities.GetAllSessions()
+    except (comtypes.COMError, OSError):  # no output device
+        return set()
+    names = set()
+    for session in sessions:
+        try:
+            path = process_path(session.ProcessId) if session.State == AUDIO_SESSION_ACTIVE else ""
+        except comtypes.COMError:
+            continue  # the session just ended
+        if path:
+            names.add(Path(path).stem.lower())
+    return names
+
+def in_game_folder(path):
+    return any(folder in str(path).lower() for folder in GAME_FOLDERS)
+
+def sound_would_disturb():
+    """Title (or program name) of what FL's sound would play over (see above), or None"""
+    front = user32.GetForegroundWindow()
+    if front:
+        path = app_path(front)
+        program = path.stem.lower()
+        if program not in OWN_APPS and (program in MEDIA_PLAYERS or in_game_folder(path)
+                                        or program in playing_apps()):
+            return window_title(front).strip() or path.stem
+    return full_screen_app(OWN_APPS)
+
+def ask_before_sound(ok):
+    """Raise unless ok (the user said yes) or there's nothing for FL's sound to play over"""
+    if ok:
+        return
+    what = sound_would_disturb()
+    if what:
+        raise FLStudioError(f"{what!r} is in front or full screen, so this would play FL Studio's sound over "
+                            "it. Ask the user first; on their yes, call again with ok=true.")
 
 def fl_is_in_front():
     """Whether the window in front is one of FL Studio's (main window, box, menu, plugin window)"""
