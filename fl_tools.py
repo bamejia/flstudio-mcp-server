@@ -2095,8 +2095,14 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                 raise ValueError(f"Too many points for FL's undo history (about {entries} steps, 95 at most): "
                                  "split them into more clips.")
             x_at = view.x_at
-            # A point's x; the clip's last point is on its right edge, where the mouse can be just off it
-            point_x = lambda ticks: x_at(ticks) - (round(2 * scale) if ticks == end_ticks else 0)
+            def point_x(ticks):
+                """x where FL's hint names a point: mid-tick. Its hint area starts at its tick's first
+                pixel and spans about a tick, so the rounded x of the tick can be a pixel short (on the
+                tension handle before it, zoomed in). The clip's last point is on its right edge, where
+                the mouse can be just off the clip."""
+                if ticks == end_ticks:
+                    return x_at(ticks) - round(2 * scale)
+                return max(x_at(ticks), round(view.x_of(ticks + 0.5)))  # x_at first: it scrolls
             if to:  # over any clip's header the hint is "start for length", over the grid a time
                 spacing = max(step, (end_ticks - start) // 64)
                 for ticks in range(start, end_ticks, spacing):
@@ -2247,7 +2253,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
             # FL's hint names points "Point k/n", but the control's units when it shows a value
             # there (mixer volume: dB): then set the control, Copy value (Last tweaked menu) and
             # Paste value (the point menu's item above Type in value)
-            typed = view.stable_hint(x_at(start), y_of(level)).startswith("Point ")
+            typed = view.stable_hint(point_x(start), y_of(level)).startswith("Point ")
             copied, pasted = None, set()  # Paste value also makes a point's curve hold
             for k, (ticks, value, *_) in enumerate(clip, start=1):
                 if abs(value - level) < 1e-6:
