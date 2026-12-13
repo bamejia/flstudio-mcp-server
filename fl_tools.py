@@ -22,7 +22,7 @@ from fl_bridge import (CC_TEMPO_LSB, CC_TEMPO_MSB, CC_TEMPO_REPLY_LSB, CC_TEMPO_
                        VK_ESCAPE, VK_HOME, VK_L, VK_R, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP, FLStudioError,
                        ensure_listener, fl_in_front, fl_install_dir, child_windows, class_name, click, cursor_kept,
                        fl_log, fl_main_window, fl_request, focus_kept, foreground_class, hover, fl_top_window,
-                       fl_still_in_front, fl_top_windows, fl_windows, open_in_fl, permissions, press_keys,
+                       require_fl_in_front, fl_top_windows, fl_windows, open_in_fl, permissions, press_keys,
                        require, run_export_notes,
                        save_permissions, drag, monitor_rect, screen_grab,
                        screen_colors, send, tempo_replies, type_text, uncovered, window_dpi, window_rect,
@@ -878,8 +878,10 @@ SNAP_BUTTON = "Snap to grid"  # the playlist caption's snap button (its hint)
 SNAP_MENU = ("main", None, "line", "cell", None, "none", "1/6 step", "1/4 step", "1/3 step", "1/2 step", "step",
              "1/6 beat", "1/4 beat", "1/3 beat", "1/2 beat", "beat", "bar", None, "events", "markers")
 SNAP_ITEMS = {"main": -1, "none": 3, "1/6 step": 4, "1/4 step": 5, "1/3 step": 6, "1/2 step": 7, "step": 8}
-SNAP_MENU_HEIGHT, SNAP_MENU_EDGE, SNAP_MENU_SEP = 324, 1.6, 7.2
-MENU_ROW_EXACT = 17.6  # a popup menu row (22 px at 125%)
+SNAP_NONE, SNAP_STEP = SNAP_ITEMS["none"], SNAP_ITEMS["step"]
+SNAP_MENU_HEIGHT, SNAP_MENU_EDGE, SNAP_MENU_SEP = 324, 1.6, 7.2  # px: whole menu, top border, a separator block
+SNAP_MENU_SLACK = 12  # px its height may differ by (FL versions, themes) and still be read
+MENU_ROW_EXACT = 17.6  # a popup menu row, px at 100% (22 px at 125%)
 
 def zoom_view(steps):
     """Zoom the playlist in (> 0) or out by FL's zoom steps, then wait out its animation (~0.3 s:
@@ -987,12 +989,13 @@ class PlaylistMouse:
                 raise FLStudioError("The playlist's view kept moving (zoom or scroll).")
             if None in read or read[0] == read[1]:
                 raise FLStudioError("Couldn't read the playlist's time scale from FL's hint bar.")
-            if (xs[1] - xs[0]) / (read[1] - read[0]) >= 1.5:
+            per_tick = (xs[1] - xs[0]) / (read[1] - read[0])
+            if per_tick >= 1.5:
                 # A tick spans pixels (zoomed in far): where each read tick starts, else up to a tick off
                 xs = list(xs)
                 for i, seen in enumerate(read):
                     x = round(xs[i])
-                    for _ in range(12):
+                    for _ in range(math.ceil(per_tick) + 1):  # at most a tick's width
                         if hint_ticks(self.hint(x - 1, top + 8), self.ppq, self.ppb) != seen:
                             break
                         x -= 1
@@ -1028,7 +1031,7 @@ class PlaylistMouse:
         time.sleep(0.2)  # drawn
         rect = window_rect(opened[0])
         scale = window_dpi(opened[0]) / 96
-        if abs((rect[3] - rect[1]) / scale - SNAP_MENU_HEIGHT) > 12:
+        if abs((rect[3] - rect[1]) / scale - SNAP_MENU_HEIGHT) > SNAP_MENU_SLACK:
             close_boxes()
             raise FLStudioError("The playlist's snap menu isn't as expected; nothing changed.")
         band = menu_highlight(rect, scale)
@@ -1036,7 +1039,7 @@ class PlaylistMouse:
             close_boxes()
             raise FLStudioError("Couldn't see which snap the playlist has.")
         middle = (band[0] + band[1]) / 2 - rect[1]
-        y, index = SNAP_MENU_EDGE * scale, 0
+        y = SNAP_MENU_EDGE * scale
         for item in SNAP_MENU:
             height = (SNAP_MENU_SEP if item is None else MENU_ROW_EXACT) * scale
             if item is not None and y <= middle < y + height:
@@ -1055,10 +1058,14 @@ class PlaylistMouse:
             return
 
         def put_back():
-            close_boxes()
-            menu = self.snap_menu()[0]
-            click((menu[0] + menu[2]) // 2, menu[1] + middle)
-            if wait_for(popups, lambda p: not p, 1.5):
+            try:  # a failure only warns: it mustn't undo a finished clip
+                close_boxes()
+                menu = self.snap_menu()[0]
+                click((menu[0] + menu[2]) // 2, menu[1] + middle)
+                closed = not wait_for(popups, lambda p: not p, 1.5)
+            except FLStudioError:
+                closed = False
+            if not closed:
                 close_boxes()
                 self.warnings.append("Couldn't put the playlist's snap back; pick it again in its caption.")
         press_keys(VK_HOME)  # Main
@@ -1088,6 +1095,21 @@ class PlaylistMouse:
                                 "zoom; make it wider.")
         return round(x)
 
+    def nudged(self, x, ticks_off):
+        """x moved by a number of ticks (at least a pixel)"""
+        move = ticks_off * self.x_ticks[2]
+        return round(x + (move if abs(move) >= 1 else math.copysign(1, move)))
+
+    def aim(self, ticks, x, y):
+        """x where FL's hint at (x, y) shows that time (the ruler's reading can be a tick off far
+        zoomed in)"""
+        for _ in range(4):
+            shown = hint_ticks(self.stable_hint(x, y), self.ppq, self.ppb)
+            if shown is None or abs(shown - ticks) * self.x_ticks[2] < 0.5:
+                break
+            x = self.nudged(x, ticks - shown)
+        return x
+
     def scroll_to(self, ticks):
         """Scroll so a time shows, by whole bars (FL's API), the bar before its own at the left
         edge when both fit; where a bar is wider than the grid, scroll_fine"""
@@ -1112,15 +1134,18 @@ class PlaylistMouse:
         def nearest(span):  # (the bar to put at the left edge, how far the middle is then from the time)
             left = max(0, round((ticks - span / 2) / self.ppb))
             return left, abs(ticks - left * self.ppb - span / 2)
-        steps = next((k for k in range(1, MAX_ZOOM) if nearest(width / now * ZOOM_STEP ** k)[1] < width / now * 0.3), None)
+        span = width / now  # ticks the grid shows now
+        # Zoom steps after which a whole-bar scroll puts the view's middle within 30% of a grid of the
+        # time, so zooming back in (about the middle) shows it
+        steps = next((k for k in range(1, MAX_ZOOM) if nearest(span * ZOOM_STEP ** k)[1] < span * 0.3), None)
         if steps is None:
             raise FLStudioError(f"Couldn't scroll the playlist to {tick_text(ticks, self.ppq, self.ppb)}.")
         zoom_view(-steps)
         out = self.per_tick()
-        steps = round(math.log(now / out, ZOOM_STEP))  # FL may zoom out less (where the whole song fits)
+        taken = round(math.log(now / out, ZOOM_STEP))  # FL may zoom out less (where the whole song fits)
         scroll_view(nearest(width / out)[0] + 1)
-        if steps:
-            zoom_view(steps)
+        if taken:
+            zoom_view(taken)
         if abs(self.per_tick() / now - 1) > 0.03:
             raise FLStudioError("The playlist's zoom changed while scrolling it.")
 
@@ -1248,12 +1273,13 @@ def point_ticks(time_, ppq, ppb):
             time_ = float(time_)
         except ValueError:
             raise ValueError(f"A time is a bar (3.25) or \"bar:step:tick\" (3:05:12), not {time_!r}") from None
-    if not time_ >= 1:
+    if not time_ >= 1:  # also refuses NaN
         raise ValueError(f"Bar {time_} is before the song start (bar 1)")
-    return round((float(time_) - 1) * ppb)
+    return round((time_ - 1) * ppb)
 
-SNAP_GRIDS = ((8, 1), (7, 2), (6, 3), (5, 4), (4, 6))  # midi.Snap_*: step, 1/2, 1/3, 1/4, 1/6 step
-SNAP_NONE = 3
+# The step grids, coarsest first: (snap item, parts of a step)
+SNAP_GRIDS = ((SNAP_ITEMS["step"], 1), (SNAP_ITEMS["1/2 step"], 2), (SNAP_ITEMS["1/3 step"], 3),
+              (SNAP_ITEMS["1/4 step"], 4), (SNAP_ITEMS["1/6 step"], 6))
 
 def point_snap(times, ppq):
     """(midi.Snap_* mode, its cell in ticks) to place points at these times: the coarsest of step,
@@ -1342,7 +1368,7 @@ def delete_clip(bar: float, track: str):
 # Rename box's title names the current one; FPT_ArrangementJog switches to the next or
 # previous one (wrapping) and FL's hint then names it.
 ARRANGEMENT_BUTTON = "Current Arrangement"
-MENU_ROW = 18  # menu row height at 100% scaling (22 px at 125%)
+MENU_ROW = 18  # menu row height at 100% scaling, MENU_ROW_EXACT rounded (for counting rows)
 VK_A, VK_C, VK_D = 0x41, 0x43, 0x44
 RENAME_TITLE = re.compile(r"Rename (.*) as\.\.\.", re.S)
 ARRANGEMENT_ACTIONS = {"": "list", "l": "list", "a": "add", "c": "clone", "r": "rename", "d": "delete",
@@ -1751,7 +1777,6 @@ TOOLS_MENU_SIZE = (445, 326)  # the Tools menu (two columns) at 100% scaling
 LAST_TWEAKED_ROW = 27  # the middle of its "Last tweaked" row, above its bottom (100%)
 CREATE_CLIP_ROW = 134  # rows' middles below the Last tweaked submenu's top (100%)
 COPY_VALUE_ROW = 235
-SNAP_STEP = 8  # midi.Snap_* for a 16th step
 POINT_GAP = 8  # px at 100% scaling: points closer than this get the playlist zoomed in (their hints mix)
 SNAP_CELL = 2.8  # px (100%) a snap cell needs for a click to land in it (a miss is placed again)
 FREE_TICK = 2.1  # px (100%) a tick needs for points off every snap grid (no snap: FL puts them where clicked)
@@ -1817,17 +1842,16 @@ def close_boxes(boxes=("TNameEditForm",)):
     API, and FL refuses API calls while one is open) left open"""
     for attempt in range(6):
         if any(fl_top_window(cls) for cls in boxes):
+            escape = True
+        elif popups():
+            fl_request("ui", close_menu=True)  # a closed menu's window may linger a moment
+            escape = attempt >= 3  # the API didn't close it
+        else:
+            return
+        if escape:
             if not fl_is_in_front():
                 return  # Escape would go to the window in front (maybe a game)
             press_keys(VK_ESCAPE)
-        elif popups():
-            fl_request("ui", close_menu=True)  # a closed menu's window may linger a moment
-            if attempt >= 3:
-                if not fl_is_in_front():
-                    return
-                press_keys(VK_ESCAPE)  # the API didn't close it
-        else:
-            return
         time.sleep(0.2)
 
 def menu_keys(keys):
@@ -1875,6 +1899,8 @@ RACK_FILTER = "Channel display filter"  # the channel rack caption's filter menu
 RACK_FILTER_SPOT = (112, 8)  # px (100%) from the rack's top left: on that button
 # Its menu: All, a separator, Automation, Unsorted, then the user's groups (middles, px at 100% below its top)
 RACK_ALL_ROW, RACK_UNSORTED_ROW = 9.6, 52
+RACK_GROUPS_TRIED = 12  # Unsorted + up to 11 of the user's groups
+MENU_ITEM_X = 30  # px (100%) into a menu: on its items' text
 
 def rack_filter_back(before, created=None):
     """Put the channel rack's filter group back: FL switches it to "Automation" when it makes an
@@ -1902,12 +1928,13 @@ def rack_filter_back(before, created=None):
             button = next((spot for spot in spots if hint(*spot) == RACK_FILTER), None)
             if button is None:
                 raise FLStudioError("couldn't find its filter button")
-            button = (button[0] + 3 * scale, button[1])
+            button = (button[0] + 3 * scale, button[1])  # into it: the sweep stops at its left edge
             rows = [RACK_ALL_ROW] if len(before["names"]) == before["all"] else []
-            rows += [RACK_UNSORTED_ROW + i * MENU_ROW_EXACT for i in range(12)] + [RACK_ALL_ROW]
-            height = None
+            rows += [RACK_UNSORTED_ROW + i * MENU_ROW_EXACT for i in range(RACK_GROUPS_TRIED)] + [RACK_ALL_ROW]
+            height = None  # the menu's, once seen
+            below_menu = lambda row: height is not None and row * scale > height - 4 * scale  # 4: its bottom border
             for row in dict.fromkeys(rows):
-                if height is not None and row * scale > height - 4 * scale:
+                if below_menu(row):
                     continue
                 click(*button)
                 opened = wait_for(popups, bool, 1.5)
@@ -1915,10 +1942,10 @@ def rack_filter_back(before, created=None):
                     raise FLStudioError("its filter menu didn't open")
                 menu = window_rect(opened[0])
                 height = menu[3] - menu[1]
-                if row * scale > height - 4 * scale:
+                if below_menu(row):
                     close_boxes()
                     continue
-                click(menu[0] + 30 * scale, menu[1] + round(row * scale))
+                click(menu[0] + MENU_ITEM_X * scale, menu[1] + round(row * scale))
                 if wait_for(popups, lambda p: not p, 1):
                     close_boxes()
                 if wait_for(same, bool, 1):
@@ -1978,8 +2005,8 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
     Other curves: FL's own effect (stairs, pulse, wave: frequency). The last point's curve and
     tension apply only past it (end). Points added by hand later take the last curve/tension set.
     to: playlist track (number or name) for the clip; the time range must be free there.
-    after: instead, insert a new track after this one for it. end: the clip's end, as bar (default:
-    the last point). name: rename the clip. Returns {"clip": name, "track": number, "undo": steps
+    after: instead, insert a new track after this one for it. end: the clip's end, as a point's bar
+    (default: the last point). name: rename the clip. Returns {"clip": name, "track": number, "undo": steps
     that undo it all (None if FL's history couldn't tell)}; problems come back as warnings. FL
     comes to the front; FL windows over the playlist hide for a moment; for close or fine points
     the playlist zooms in, then back; its snap changes meanwhile; FL's switch of the channel
@@ -2034,11 +2061,10 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
     snap_mode, cell = point_snap([c[0] for c in clip[1:-1]], ppq)
     # px per tick (100%) the playlist needs: points apart enough to tell, tension handles from their
     # points, snap cells wide enough to click in (or ticks, without a snap)
-    need = max([POINT_GAP / (b[0] - a[0]) for a, b in segments] +
-               [TENSION_GAP / (b[0] - a[0]) for a, b in segments if a[3]] +
-               [SNAP_CELL / cell if cell else FREE_TICK])
+    gaps = [(TENSION_GAP if a[3] else POINT_GAP) / (b[0] - a[0]) for a, b in segments]  # TENSION_GAP > POINT_GAP
+    need = max(gaps + [SNAP_CELL / cell if cell else FREE_TICK])
     if need > MAX_TICK:
-        a, b = max(segments, key=lambda s: (TENSION_GAP if s[0][3] else POINT_GAP) / (s[1][0] - s[0][0]))
+        a, b = segments[gaps.index(max(gaps))]
         raise ValueError(f"Points at {tick_text(a[0], ppq, ppb)} and {tick_text(b[0], ppq, ppb)} are too close for "
                          f"FL's playlist (at least {math.ceil(POINT_GAP / MAX_TICK)} ticks apart, "
                          f"{math.ceil(TENSION_GAP / MAX_TICK)} with tension).")
@@ -2188,27 +2214,12 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
             # Add the points between the ends, while the line is still flat. A segment's tension
             # handle sits on the line halfway along it, where an evenly spaced point would go, so
             # click off the line: the point still lands on it
-            def nudged(x, ticks_off):
-                """x moved by a number of ticks (at least a pixel)"""
-                move = ticks_off * view.x_ticks[2]
-                return round(x + (move if abs(move) >= 1 else math.copysign(1, move)))
-
-            def aim(ticks, x, y):
-                """x where FL's hint over the clip's body shows that time (the ruler's reading can be
-                a tick off far zoomed in)"""
-                for _ in range(4):
-                    shown = hint_ticks(view.stable_hint(x, y), ppq, ppb)
-                    if shown is None or abs(shown - ticks) * view.x_ticks[2] < 0.5:
-                        break
-                    x = nudged(x, ticks - shown)
-                return x
-
             n = 2
             for k, (ticks, *_) in enumerate(clip[1:-1], start=2):
                 y = y_of(level)
                 off = y_of(level - 0.35 if level > 0.5 else level + 0.35)
                 x_at(ticks)  # in view
-                x = aim(ticks, round(view.x_of(ticks + 0.5)), off)  # mid-tick: FL adds it at the tick under the mouse
+                x = view.aim(ticks, round(view.x_of(ticks + 0.5)), off)  # mid-tick: FL adds it at the tick under the mouse
                 for again in (False, True):
                     view.clear(x, off)
                     hover(x, off)
@@ -2220,7 +2231,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                         break
                     # FL put it a tick or so off: undo it, and click once more, moved by that
                     move_history(1, undo=True)
-                    x = nudged(x, ticks - landed)
+                    x = view.nudged(x, ticks - landed)
                 n += 1
                 if not on_point(shown, point_hint(k, n, ticks)):
                     raise FLStudioError(f"Adding a point at {tick_text(ticks, ppq, ppb)}: FL's hint shows {shown!r}.")
@@ -2439,7 +2450,7 @@ def find_below(name, expected, check_current):
 def browser_keys(*vks):
     """Press keys in FL's browser, only if FL is still in front and the browser has keyboard focus
     (elsewhere Ctrl+R exports the song)"""
-    fl_still_in_front()
+    require_fl_in_front()
     if browser()["focused"] != "Browser":
         raise FLStudioError("FL Studio's browser didn't get keyboard focus, so no keys were sent.")
     press_keys(*vks)
@@ -2447,7 +2458,7 @@ def browser_keys(*vks):
 
 def browser_enter():
     """Enter in FL's browser (loads the selected file), through the API; same checks as browser_keys"""
-    fl_still_in_front()
+    require_fl_in_front()
     if browser()["focused"] != "Browser":
         raise FLStudioError("FL Studio's browser didn't get keyboard focus, so nothing was loaded.")
     fl_request("ui", keys=["enter"])
@@ -2501,7 +2512,7 @@ def close_active_effects():
         if effect["active"] is None:
             return
         time.sleep(0.3)
-        fl_still_in_front()
+        require_fl_in_front()
         if not fl_request("active_effect")["focused"].startswith(effect["name"]):
             break  # its window didn't get focus: Esc would close something else
         fl_request("ui", keys=["escape"])
@@ -2547,7 +2558,8 @@ def add_instrument(plugin: str, link: bool = False, track: bool = False):
     _, preset = find_preset(plugin, "Generators")
     before = [c["name"] for c in fl_request("get_channel_names")]
     warnings = []
-    require("focus", *(["mouse"] if track else []))  # before adding, so a refusal leaves FL as it was
+    if track:
+        require("mouse")  # instrument_track needs it: check before adding, so a refusal leaves FL as it was
     with focus_kept(warnings):
         open_in_fl(preset)
         after = wait_for(lambda: [c["name"] for c in fl_request("get_channel_names")],
@@ -2693,7 +2705,7 @@ def add_effect(plugin: str, track: str, slot: int | None = None):
 INSTRUMENT_ACTIONS = {"": "assign", "a": "assign", "assign": "assign", "s": "separate", "sep": "separate",
                       "separate": "separate", "u": "separate", "unassign": "separate"}
 CHANNEL_BUTTON_X = 210  # the middle of the channel buttons, right of the rows' left edge (100%)
-LINK_MENU_ROW, LINK_MENU_PAD = 17.6, 3.2  # Use existing channel menu: row height, top + bottom border (px at 100%)
+LINK_MENU_PAD = 3.2  # Use existing channel menu: top + bottom border (px at 100%; rows: MENU_ROW_EXACT)
 VK_I, VK_T, VK_U = 0x49, 0x54, 0x55
 
 def linked(link):
@@ -2786,7 +2798,7 @@ def link_on_track(before, track, links, seen):
                                             f"playlist track {view.track}'s menu.")
                 scale = window_dpi(menus[0]) / 96
                 _, menu_top, _, menu_bottom = window_rect(menus[0])  # the newest menu is in front
-                listed = round((menu_bottom - menu_top - LINK_MENU_PAD * scale) / (LINK_MENU_ROW * scale))
+                listed = round((menu_bottom - menu_top - LINK_MENU_PAD * scale) / (MENU_ROW_EXACT * scale))
                 if listed != len(unlinked):
                     raise FLStudioError(f"FL lists {listed} channels to link, expected {len(unlinked)}.")
                 menu_keys(["down"] * (unlinked.index(before["index"]) + 1))
