@@ -26,7 +26,7 @@ from fl_bridge import (CC_TEMPO_LSB, CC_TEMPO_MSB, CC_TEMPO_REPLY_LSB, CC_TEMPO_
                        require, run_export_notes,
                        save_permissions, drag, monitor_rect, screen_grab,
                        screen_colors, send, tempo_replies, type_text, uncovered, window_dpi, window_rect,
-                       window_title, mouse_parked, fl_is_in_front)
+                       window_title, mouse_parked, fl_is_in_front, ask_before_sound)
 
 # Drum sound MIDI notes
 KICK = 36      # C1
@@ -62,12 +62,14 @@ def transport_request(cmd, done, **args):
         state = fl_request("transport_state")
     raise FLStudioError(f"FL Studio didn't apply {cmd}; its transport state is {state}")
 
-def play(mode: str = "", beat: float | None = None):
+def play(mode: str = "", beat: float | None = None, ok: bool = False):
     """
     Start or resume playback (no-op if already playing). Returns "playing".
     mode: "p"/"pattern" or "s"/"song"; sets FL's PAT/SONG switch, which stays set.
     beat: jump to this beat from the pattern/song start, also while playing.
     Fails while record is on (play would record); record(False) turns it off.
+    ok: true only after the user said yes to sound now (it refuses while a game, video or music app
+    is in front or full screen).
     """
     args = {}
     if mode:
@@ -76,6 +78,7 @@ def play(mode: str = "", beat: float | None = None):
         args["mode"] = PLAY_MODES[mode.lower()]
     if beat is not None:
         args["beat"] = beat
+    ask_before_sound(ok)
     # A jump shows as a position at (or, still playing, just past) the beat
     transport_request("play", lambda s: s["playing"] and s["mode"] == args.get("mode", s["mode"])
                       and (beat is None or beat - 0.01 <= s["beat"] < beat + 1), **args)
@@ -1694,7 +1697,8 @@ class RecordFilter:
             current = self.toggle(item, current)
         return before
 
-def record_automation(param: str, points: list[list], channel: str = "", track: str = "", slot: int | None = None):
+def record_automation(param: str, points: list[list], channel: str = "", track: str = "", slot: int | None = None,
+                      ok: bool = False):
     """
     Record automation by playing FL with recording on and moving the control in real time
     (accurate to a few ms; plays sound). It lands where FL records automation: the active
@@ -1704,6 +1708,8 @@ def record_automation(param: str, points: list[list], channel: str = "", track: 
     points: [[beat, value], ...], linear between; value 0-1, or display text for plugin params.
     FL's record filter is set to Automation only meanwhile and put back after (mouse; with
     mouse use off it stays as it is and must have Automation ticked).
+    ok: true only after the user said yes to sound now (it refuses while a game, video or music app
+    is in front or full screen).
     """
     if bool(channel) == bool(track):
         raise ValueError("Give either channel, or track (and slot)")
@@ -1714,6 +1720,7 @@ def record_automation(param: str, points: list[list], channel: str = "", track: 
         points = [[beat, resolve_value(value, param, args)] for beat, value in points]
     if not points:
         raise ValueError("Give at least one point")
+    ask_before_sound(ok)
     beats = max(p[0] for p in points) - min(p[0] for p in points)
     seconds = beats * 60 / max(get_tempo(), 10)
     warnings, before, error = [], None, None
@@ -2986,8 +2993,13 @@ def instrument_track(channel: str | list[str], action: str = "", track: str | li
                 fl_request("select", channel=previous["channel"])
     return with_warnings(result, warnings)
 
-def send_melody(notes_data):
-    """(Legacy; prefer add_notes.) Records notes over MIDI: notes_data lines "note,velocity,length,position" (beats; 0.1 resolution; max 127)."""
+def send_melody(notes_data, ok: bool = False):
+    """
+    (Legacy; prefer add_notes.) Records notes by playing them over MIDI (plays sound): notes_data
+    lines "note,velocity,length,position" (beats; 0.1 resolution; max 127).
+    ok: true only after the user said yes to sound now (it refuses while a game, video or music app
+    is in front or full screen).
+    """
     # Parse the notes_data string into a list of note tuples
     notes = []
     for line in notes_data.strip().split('\n'):
@@ -3011,6 +3023,7 @@ def send_melody(notes_data):
 
     if not notes:
         return "No valid notes found in input data"
+    ask_before_sound(ok)
 
     # Create the MIDI data array (5 values per note)
     midi_data = []
@@ -3041,27 +3054,35 @@ def send_melody(notes_data):
     print(f"Transferring {len(notes)} notes ({len(midi_data)} MIDI values)...", file=sys.stderr)
 
     # Initial toggle signal (note 0)
-    send_midi_note(0)
+    midi_note(0)
     time.sleep(0.01)
 
     # Send total count of notes
-    send_midi_note(min(127, len(notes)))
+    midi_note(min(127, len(notes)))
     time.sleep(0.01)
 
     # Send all MIDI data values
     for i, value in enumerate(midi_data):
-        send_midi_note(value)
+        midi_note(value)
         #time.sleep(0.1)
         #print(f"Sent MIDI value {i+1}/{len(midi_data)}: {value}")
 
-    send_midi_note(127)
+    midi_note(127)
 
     #print(f"Melody transfer complete: {len(notes)} notes sent")
     return f"Melody successfully transferred: {len(notes)} notes ({len(midi_data)} MIDI values) sent to FL Studio"
 
-# Send a MIDI note message
-def send_midi_note(note: int, velocity: int = 1, duration: float = 0.01):
-    """Send a MIDI note on, then off after duration seconds."""
+def send_midi_note(note: int, velocity: int = 1, duration: float = 0.01, ok: bool = False):
+    """
+    Send a MIDI note on to FL, then off after duration seconds (may play sound).
+    ok: true only after the user said yes to sound now (it refuses while a game, video or music app
+    is in front or full screen).
+    """
+    ask_before_sound(ok)
+    midi_note(note, velocity, duration)
+
+def midi_note(note, velocity=1, duration=0.01):
+    """Send a MIDI note on, then off after duration seconds"""
     note_on = Message('note_on', note=note, velocity=velocity)
     send(note_on)
     #print(f"Sent MIDI note {note} (on), velocity {velocity}")

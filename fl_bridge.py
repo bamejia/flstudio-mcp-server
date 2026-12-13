@@ -18,8 +18,11 @@ from collections import deque
 from ctypes import wintypes
 from pathlib import Path
 
+import comtypes
 import mido
+import psutil
 from mido import Message
+from pycaw.pycaw import AudioUtilities
 
 # Commands go to FL Studio on the loopMIDI port named "loopMIDI Port".
 # Windows appends an index to port names, so match by prefix.
@@ -720,9 +723,10 @@ def monitor_rect(x, y):
 # Claude and screensavers. Same video list as ScreenState.VideoApps in
 # AI Scripts\Claude Scripts\claude-chat-tools.ps1: keep both in step.
 # Keys and clicks also go only to FL (require_fl_in_front), so a game that opens mid-tool gets none.
-VIDEO_APPS = {"msedge", "chrome", "firefox", "brave", "opera", "vivaldi", "vlc", "mpc-hc", "mpc-hc64",
-              "mpc-be", "mpc-be64", "mpv", "potplayer", "potplayermini", "potplayermini64", "wmplayer",
-              "microsoft.media.player", "plex", "video.ui", "kodi", "smplayer"}
+BROWSERS = {"msedge", "chrome", "firefox", "brave", "opera", "vivaldi"}
+VIDEO_PLAYERS = {"vlc", "mpc-hc", "mpc-hc64", "mpc-be", "mpc-be64", "mpv", "potplayer", "potplayermini",
+                 "potplayermini64", "wmplayer", "microsoft.media.player", "plex", "video.ui", "kodi", "smplayer"}
+VIDEO_APPS = BROWSERS | VIDEO_PLAYERS
 FULL_SCREEN_OK_APPS = VIDEO_APPS | {FL_PROCESS_NAME.removesuffix(".exe"), "claude"}
 QUNS_RUNNING_D3D_FULL_SCREEN = 3  # a game in exclusive full-screen mode
 DWMWA_CLOAKED = 14
@@ -802,17 +806,18 @@ def fills_monitor(hwnd):
     return (origin.x <= m.left and origin.y <= m.top
             and origin.x + client.right >= m.right and origin.y + client.bottom >= m.bottom)
 
-def full_screen_ok(name, extension):
-    return name.lower() in FULL_SCREEN_OK_APPS or extension == ".scr"  # .scr: a screensaver
+def full_screen_ok(name, extension, ok_apps):
+    return name.lower() in ok_apps or extension == ".scr"  # .scr: a screensaver
 
-def full_screen_app():
+def full_screen_app(ok_apps=FULL_SCREEN_OK_APPS):
     """Title (or program name) of a full-screen game or app open on any monitor (in front or
-    not), or None. Videos, FL Studio, Claude and screensavers don't count."""
+    not), or None. Programs in ok_apps (default: videos, FL Studio, Claude) and screensavers
+    don't count."""
     state = ctypes.c_int()
     if not shell32.SHQueryUserNotificationState(ctypes.byref(state)) and state.value == QUNS_RUNNING_D3D_FULL_SCREEN:
         front = user32.GetForegroundWindow()
         app = app_of(front) if front else None
-        if app and not full_screen_ok(*app):
+        if app and not full_screen_ok(*app, ok_apps):
             return window_title(front).strip() or app[0]
     found = []
 
@@ -820,7 +825,7 @@ def full_screen_app():
     def check(hwnd, _):
         if fills_monitor(hwnd):
             app = app_of(hwnd)
-            if not full_screen_ok(*app):
+            if not full_screen_ok(*app, ok_apps):
                 found.append(window_title(hwnd).strip() or app[0])
                 return False
         return True
@@ -839,6 +844,58 @@ def refuse_if_full_screen():
         raise FLStudioError(f"A full-screen app is open ({name}), so FL Studio can't come to the front or "
                             "use the mouse now. Try again once the user has closed or minimized it.")
     _no_full_screen_until = time.monotonic() + NO_FULL_SCREEN_FOR
+
+# --- Sound over what the user watches, hears or plays (user, 2026-12-12) ------------
+# Tools that make FL play sound refuse until the user says yes (their ok argument) while a
+# full-screen app is open on any monitor (videos too), or the window in front is a media player,
+# a game (in a game store's folder) or playing sound itself. FL Studio and Claude don't count.
+MEDIA_PLAYERS = VIDEO_PLAYERS | {"spotify", "applemusic", "itunes", "amazon music", "tidal", "deezer",
+                                 "foobar2000", "aimp", "winamp", "musicbee"}
+GAME_FOLDERS = ("\\steamapps\\common\\", "\\epic games\\", "\\riot games\\", "\\xboxgames\\",
+                "\\gog games\\", "\\ea games\\", "\\ubisoft game launcher\\games\\")
+SOUND_OK_APPS = {FL_PROCESS_NAME.removesuffix(".exe"), "claude"}
+AUDIO_SESSION_ACTIVE = 1  # AudioSessionStateActive: the session is playing
+COINIT_APARTMENTTHREADED = 0x2
+ole32 = ctypes.WinDLL("ole32")
+
+def playing_apps():
+    """Lowercase names of the programs playing sound now (audio sessions of the default output);
+    any that can't be read are left out"""
+    ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)  # this thread may be new to COM (else a no-op)
+    try:
+        sessions = AudioUtilities.GetAllSessions()
+    except comtypes.COMError:  # no output device
+        return set()
+    names = set()
+    for session in sessions:
+        try:
+            if session.ProcessId and session.State == AUDIO_SESSION_ACTIVE:
+                names.add(Path(session.Process.name()).stem.lower())
+        except (comtypes.COMError, psutil.Error):
+            pass  # the session or its program just ended
+    return names
+
+def sound_would_disturb():
+    """Title (or program name) of what FL's sound would play over (see above), or None"""
+    front = user32.GetForegroundWindow()
+    if front:
+        name, _ = app_of(front)
+        program = name.lower()
+        if program not in SOUND_OK_APPS and (
+                program in MEDIA_PLAYERS
+                or any(folder in window_process(front)[1].lower() for folder in GAME_FOLDERS)
+                or program in playing_apps()):
+            return window_title(front).strip() or name
+    return full_screen_app(SOUND_OK_APPS)
+
+def ask_before_sound(ok):
+    """Raise unless ok (the user said yes) or there's nothing for FL's sound to play over"""
+    if ok:
+        return
+    what = sound_would_disturb()
+    if what:
+        raise FLStudioError(f"{what!r} is in front or full screen, so this would play FL Studio's sound over "
+                            "it. Ask the user first; on their yes, call again with ok=true.")
 
 def fl_is_in_front():
     """Whether the window in front is one of FL Studio's (main window, box, menu, plugin window)"""
