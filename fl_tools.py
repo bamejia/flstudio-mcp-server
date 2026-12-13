@@ -1098,6 +1098,16 @@ class PlaylistMouse:
                                 "zoom; make it wider.")
         return round(x)
 
+    def x_mid(self, ticks):
+        """x (rounded) of a tick's middle, scrolled into view like x_at: where FL adds an automation
+        point and where its hint shows (that area starts at the tick's first pixel and spans about a
+        tick, so the rounded x of the tick can be a pixel short, zoomed in)"""
+        x = self.x_at(ticks)
+        if self.x_of(ticks + 0.5) > self.grid[2] - 2:  # the tick's start is in view, its middle isn't
+            self.scroll_to(ticks)
+            x = self.x_at(ticks)
+        return max(x, round(self.x_of(ticks + 0.5)))  # max: x_at keeps time 0 2 px inside the grid
+
     def nudged(self, x, ticks_off):
         """x moved by a number of ticks (at least a pixel)"""
         move = ticks_off * self.x_ticks[2]
@@ -2096,13 +2106,9 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                                  "split them into more clips.")
             x_at = view.x_at
             def point_x(ticks):
-                """x where FL's hint names a point: mid-tick. Its hint area starts at its tick's first
-                pixel and spans about a tick, so the rounded x of the tick can be a pixel short (on the
-                tension handle before it, zoomed in). The clip's last point is on its right edge, where
-                the mouse can be just off the clip."""
-                if ticks == end_ticks:
-                    return x_at(ticks) - round(2 * scale)
-                return max(x_at(ticks), round(view.x_of(ticks + 0.5)))  # x_at first: it scrolls
+                """x where FL's hint names a point: mid-tick (x_mid); for the clip's last point 2 px
+                left of its tick, the clip's right edge, where the mouse can be just off the clip"""
+                return x_at(ticks) - round(2 * scale) if ticks == end_ticks else view.x_mid(ticks)
             if to:  # over any clip's header the hint is "start for length", over the grid a time
                 spacing = max(step, (end_ticks - start) // 64)
                 for ticks in range(start, end_ticks, spacing):
@@ -2231,8 +2237,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
             for k, (ticks, *_) in enumerate(clip[1:-1], start=2):
                 y = y_of(level)
                 off = y_of(level - 0.35 if level > 0.5 else level + 0.35)
-                x_at(ticks)  # in view
-                x = view.aim(ticks, round(view.x_of(ticks + 0.5)), off)  # mid-tick: FL adds it at the tick under the mouse
+                x = view.aim(ticks, point_x(ticks), off)  # mid-tick: FL adds it at the tick under the mouse
                 for again in (False, True):
                     view.clear(x, off)
                     hover(x, off)
@@ -2253,7 +2258,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
             # FL's hint names points "Point k/n", but the control's units when it shows a value
             # there (mixer volume: dB): then set the control, Copy value (Last tweaked menu) and
             # Paste value (the point menu's item above Type in value)
-            typed = view.stable_hint(point_x(start), y_of(level)).startswith("Point ")
+            typed = bool(POINT_HINT.match(view.stable_hint(point_x(start), y_of(level))))
             copied, pasted = None, set()  # Paste value also makes a point's curve hold
             for k, (ticks, value, *_) in enumerate(clip, start=1):
                 if abs(value - level) < 1e-6:
@@ -2294,10 +2299,18 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                 ticks, value = clip[k - 1][:2]
                 point_menu(point_x(ticks), y_of(value), point_hint(k, n, ticks))
                 choose_curve(k, curve)
-                if curve == "hold":  # a held segment has no tension handle halfway
-                    middle = (clip[k - 2][0] + ticks) // 2
-                    shown = view.stable_hint(x_at(middle), y_of(clip[k - 2][1]))
-                    if "tension" in shown:
+                if curve == "hold":
+                    # A held segment has no tension handle. A straight one has it halfway in time and
+                    # value; points close together leave it only the gap between their hint areas, so
+                    # look along the middle (as wide as TENSION_GAP), between the points
+                    t0, v0 = clip[k - 2][:2]
+                    x_at((t0 + ticks) // 2)  # in view
+                    middle, half = view.x_of((t0 + ticks) / 2), TENSION_GAP * scale / 2
+                    low = max(view.x_of(t0) + 1, middle - half, view.grid[0] + 2)
+                    high = min(view.x_of(ticks) - 1, middle + half, view.grid[2] - 2)
+                    handle = f"Point {k - 1} to {k} tension"
+                    if any(view.stable_hint(x, y_of((v0 + value) / 2)) == handle
+                           for x in range(math.ceil(low), math.floor(high) + 1, max(1, round(2 * scale)))):
                         raise FLStudioError(f"Point {k}'s curve didn't change to hold.")
 
             # Their tensions, from 0: drag each handle up or down (in pieces where the screen's edge
