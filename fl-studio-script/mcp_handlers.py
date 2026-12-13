@@ -286,6 +286,15 @@ def req_select(channel=None, mixer_track=None, focus=None):
         mixer.setTrackNumber(find_mixer_track(mixer_track), getattr(midi, "curfxScrollToMakeVisible", 1))
     return previous
 
+def req_rack_group(show=None):
+    """The channel rack's filter group (no API sets it): its channels' names (channelCount() and
+    getChannelName() without the global flag count in the group), how many channels there are in
+    all, whether the rack shows; show True/False shows or hides the rack first"""
+    if show is not None:
+        (ui.showWindow if show else ui.hideWindow)(midi.widChannelRack)
+    return {"names": [channels.getChannelName(c) for c in range(channels.channelCount())],
+            "all": channels.channelCount(True), "visible": bool(ui.getVisible(midi.widChannelRack))}
+
 def instrument_clues(c, track_names):
     name = channels.getChannelName(c, True)
     track = channels.getTargetFxTrack(c, True)
@@ -941,6 +950,7 @@ def req_hint():
             "vis_tick": playlist.getVisTimeTick()}
 
 REQUEST_HANDLERS = {
+    "rack_group": req_rack_group,
     "playlist_view": req_playlist_view,
     "hint": req_hint,
     "arrangement_jog": req_arrangement_jog,

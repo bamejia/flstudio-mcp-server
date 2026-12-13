@@ -199,11 +199,14 @@ def save_permissions(**changes):
     return current
 
 def require(*names):
-    """Raise unless the user allows each of names ("focus", "mouse")"""
+    """Raise unless the user allows each of names ("focus", "mouse") and no full-screen game
+    or app is open (refuse_if_full_screen)"""
     allowed = permissions()
     for name in names:
         if not allowed[name]:
             raise FLStudioError(PERMISSION_ERRORS[name])
+    if names:
+        refuse_if_full_screen()
 
 def fl_request(cmd, timeout=10.0, **args):
     """Run a command in the FL Studio script and return its result"""
@@ -375,6 +378,7 @@ def press_keys(*vks):
     """Press keys together (modifiers first), then release them in reverse order. Page
     Up..Delete (arrows, Home, End, Insert) go as extended keys: otherwise Windows takes them
     for numpad keys and drops a held Shift (Shift+Down then scrolls instead of moving)."""
+    require_fl_in_front()
     flags = lambda vk: KEYEVENTF_EXTENDEDKEY if 0x21 <= vk <= 0x2E else 0
     for vk in vks:
         user32.keybd_event(vk, 0, flags(vk), 0)
@@ -398,6 +402,7 @@ KEYEVENTF_UNICODE = 0x0004
 def type_text(text):
     """Type text into the focused control as Unicode characters (any language, symbols).
     FL's name boxes dropped a Unicode space, so spaces go as the Space key."""
+    require_fl_in_front()
     for char in text:
         if char == " ":
             press_keys(0x20)
@@ -432,6 +437,7 @@ def focus_kept(window_warnings):
     (any app) and slot FL back under the window that was just above it, so every window
     ends up in the same stacking order as before; minimize FL again if it was. Problems
     are appended to window_warnings. Yields (FL's main window, its window handles)."""
+    require("focus")
     target, fl_handles = fl_main_window()
     previous = user32.GetForegroundWindow()
     was_minimized = bool(user32.IsIconic(target))
@@ -454,7 +460,6 @@ def focus_kept(window_warnings):
 @contextlib.contextmanager
 def fl_in_front(window_warnings):
     """Bring FL Studio's main window to the front so keys reach it; afterwards as focus_kept"""
-    require("focus")
     with focus_kept(window_warnings) as (target, fl_handles):
         was_minimized = bool(user32.IsIconic(target))
         if not focus_window(target, accept=fl_handles):
@@ -542,19 +547,18 @@ def uncovered(target_form):
 
 @contextlib.contextmanager
 def cursor_kept():
-    """Put the mouse cursor back where it was"""
+    """Put the mouse cursor back where it was, unless a full-screen app opened meanwhile (the
+    cursor would jump inside a game)"""
     point = wintypes.POINT()
     user32.GetCursorPos(ctypes.byref(point))
     try:
         yield
     finally:
-        user32.SetCursorPos(point.x, point.y)
+        if not full_screen_app():
+            user32.SetCursorPos(point.x, point.y)
 
-def park_mouse():
-    """Move the mouse off FL's windows (the taskbar, else a screen corner FL doesn't cover): over
-    some of them (the mixer) FL keeps rewriting its hint. False if there's no such spot."""
-    if not permissions().get("mouse"):
-        return False
+def park_spot():
+    """A spot off FL's windows (the taskbar, else a screen corner FL doesn't cover), or None"""
     fl = {hwnd for hwnd, _ in fl_windows()}
     width, height = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
     spots = [(width - 1, height - 1), (0, height - 1), (width - 1, 0), (0, 0)]
@@ -562,17 +566,27 @@ def park_mouse():
     if taskbar:
         left, top, right, bottom = window_rect(taskbar)
         spots.insert(0, (left + 2, (top + bottom) // 2))
-    for x, y in spots:
-        hwnd = user32.WindowFromPoint(wintypes.POINT(x, y))
-        if hwnd and user32.GetAncestor(hwnd, GA_ROOT) not in fl:
-            user32.SetCursorPos(x, y)
-            time.sleep(0.05)
-            return True
-    return False
+    return next((spot for spot in spots if (hwnd := user32.WindowFromPoint(wintypes.POINT(*spot)))
+                 and user32.GetAncestor(hwnd, GA_ROOT) not in fl), None)
+
+@contextlib.contextmanager
+def mouse_parked():
+    """While inside, the mouse is off FL's windows (park_spot): over some of them (the mixer) FL
+    keeps rewriting its hint. Put back afterwards. Nothing moves while mouse use is off or a
+    full-screen app is open."""
+    spot = park_spot() if permissions()["mouse"] and not full_screen_app() else None
+    if not spot:
+        yield
+        return
+    with cursor_kept():
+        user32.SetCursorPos(*spot)
+        time.sleep(0.05)
+        yield
 
 def hover(x, y):
     """Move the mouse to (x, y) with a real move event, so FL updates its hint for that spot"""
     require("mouse", "focus")
+    require_fl_in_front()
     user32.SetCursorPos(int(x), int(y))
     user32.mouse_event(MOUSEEVENTF_MOVE, 1, 0, 0, 0)
     user32.mouse_event(MOUSEEVENTF_MOVE, 0xFFFFFFFF, 0, 0, 0)  # -1: back to (x, y)
@@ -653,6 +667,7 @@ def window_dpi(hwnd):
 def click(x, y, button="left", held=()):
     """Click at (x, y), holding the keys in held (e.g. (VK_SHIFT,)) during it"""
     require("mouse", "focus")
+    require_fl_in_front()
     down, up = ((MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP) if button == "left"
                 else (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP))
     user32.SetCursorPos(int(x), int(y))
@@ -669,8 +684,7 @@ def click(x, y, button="left", held=()):
 
 def drag(x, y, to_y):
     """Left-drag from (x, y) straight up or down to to_y, in small moves (FL follows each one)"""
-    require("mouse", "focus")
-    hover(x, y)
+    hover(x, y)  # checks permissions and that FL is in front
     user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
     try:
         time.sleep(0.1)
@@ -699,14 +713,146 @@ def monitor_rect(x, y):
     r = info.rcMonitor
     return r.left, r.top, r.right, r.bottom
 
-def fl_still_in_front():
-    """Raise if another window took the front from FL Studio (the user clicked elsewhere): keys
-    would go there. It isn't taken back, so the user's typing never lands in FL."""
-    _, handles = fl_main_window()
+# --- Full-screen apps (user, 2026-12-12) -----------------------------------------
+# While a full-screen game or other app is open on any monitor, every focus or mouse
+# action is refused (require checks): FL coming to the front, keys or clicks would
+# interrupt it. Full-screen videos (browsers, players) don't count, nor do FL Studio,
+# Claude and screensavers. Same video list as ScreenState.VideoApps in
+# AI Scripts\Claude Scripts\claude-chat-tools.ps1: keep both in step.
+# Keys and clicks also go only to FL (require_fl_in_front), so a game that opens mid-tool gets none.
+VIDEO_APPS = {"msedge", "chrome", "firefox", "brave", "opera", "vivaldi", "vlc", "mpc-hc", "mpc-hc64",
+              "mpc-be", "mpc-be64", "mpv", "potplayer", "potplayermini", "potplayermini64", "wmplayer",
+              "microsoft.media.player", "plex", "video.ui", "kodi", "smplayer"}
+FULL_SCREEN_OK_APPS = VIDEO_APPS | {FL_PROCESS_NAME.removesuffix(".exe"), "claude"}
+QUNS_RUNNING_D3D_FULL_SCREEN = 3  # a game in exclusive full-screen mode
+DWMWA_CLOAKED = 14
+GWL_STYLE = -16
+WS_CAPTION, WS_THICKFRAME = 0x00C00000, 0x00040000
+WS_EX_TRANSPARENT, WS_EX_TOOLWINDOW, WS_EX_LAYERED = 0x20, 0x80, 0x80000
+WS_EX_NOACTIVATE = 0x08000000
+LWA_ALPHA = 0x2
+MONITOR_DEFAULTTONULL = 0
+NO_FULL_SCREEN_FOR = 1.0  # seconds a "none open" answer is reused (mouse loops check per hover)
+
+shell32 = ctypes.WinDLL("shell32")
+shell32.SHQueryUserNotificationState.argtypes = [ctypes.POINTER(ctypes.c_int)]
+shell32.SHQueryUserNotificationState.restype = ctypes.c_long
+dwmapi = ctypes.WinDLL("dwmapi")
+dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+user32.MonitorFromWindow.restype = ctypes.c_void_p
+user32.IsZoomed.argtypes = [wintypes.HWND]
+user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+user32.GetLayeredWindowAttributes.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD),
+                                              ctypes.POINTER(wintypes.BYTE), ctypes.POINTER(wintypes.DWORD)]
+
+def app_of(hwnd):
+    """(program name without extension, its extension) of a window's process, e.g.
+    ("League of Legends", ".exe"); the window title if the program can't be read. Store apps'
+    windows belong to ApplicationFrameHost, so the program of the window inside is used."""
+    path = Path(window_process(hwnd)[1])
+    if path.stem.lower() == "applicationframehost":
+        inner = []
+
+        @WNDENUMPROC
+        def find(child, _):
+            child_path = Path(window_process(child)[1])
+            if child_path.stem and child_path.stem.lower() != "applicationframehost":
+                inner.append(child_path)
+                return False
+            return True
+
+        user32.EnumChildWindows(hwnd, find, 0)
+        path = inner[0] if inner else path
+    return (path.stem, path.suffix.lower()) if path.stem else (window_title(hwnd) or "?", "")
+
+def fills_monitor(hwnd):
+    """Whether hwnd is a full-screen window: shown (not hidden, minimized or on another virtual
+    desktop), with its content (no title bar) covering its whole monitor. Maximized windows with a
+    title bar or resize border don't count (they cover it too when the taskbar hides itself; apps
+    with their own title bar, like Electron's, keep those styles), nor do overlays that never take
+    clicks or focus."""
+    if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+        return False
+    if user32.IsZoomed(hwnd) and user32.GetWindowLongW(hwnd, GWL_STYLE) & (WS_CAPTION | WS_THICKFRAME):
+        return False
+    if user32.GetWindow(hwnd, GW_OWNER) or class_name(hwnd) in ("Progman", "WorkerW"):
+        return False
+    style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+    if style & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE):
+        return False
+    alpha, flags = wintypes.BYTE(), wintypes.DWORD()
+    if (style & WS_EX_LAYERED and user32.GetLayeredWindowAttributes(hwnd, None, ctypes.byref(alpha), ctypes.byref(flags))
+            and flags.value & LWA_ALPHA and not alpha.value):
+        return False  # fully see-through
+    cloaked = wintypes.DWORD()
+    if not dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) \
+            and cloaked.value:
+        return False
+    monitor = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL)
+    info = MONITORINFO(ctypes.sizeof(MONITORINFO))
+    if not monitor or not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+        return False
+    client, origin = wintypes.RECT(), wintypes.POINT(0, 0)
+    if not user32.GetClientRect(hwnd, ctypes.byref(client)) or not user32.ClientToScreen(hwnd, ctypes.byref(origin)):
+        return False
+    m = info.rcMonitor
+    return (origin.x <= m.left and origin.y <= m.top
+            and origin.x + client.right >= m.right and origin.y + client.bottom >= m.bottom)
+
+def full_screen_ok(name, extension):
+    return name.lower() in FULL_SCREEN_OK_APPS or extension == ".scr"  # .scr: a screensaver
+
+def full_screen_app():
+    """Title (or program name) of a full-screen game or app open on any monitor (in front or
+    not), or None. Videos, FL Studio, Claude and screensavers don't count."""
+    state = ctypes.c_int()
+    if not shell32.SHQueryUserNotificationState(ctypes.byref(state)) and state.value == QUNS_RUNNING_D3D_FULL_SCREEN:
+        front = user32.GetForegroundWindow()
+        app = app_of(front) if front else None
+        if app and not full_screen_ok(*app):
+            return window_title(front).strip() or app[0]
+    found = []
+
+    @WNDENUMPROC
+    def check(hwnd, _):
+        if fills_monitor(hwnd):
+            app = app_of(hwnd)
+            if not full_screen_ok(*app):
+                found.append(window_title(hwnd).strip() or app[0])
+                return False
+        return True
+
+    user32.EnumWindows(check, 0)
+    return found[0] if found else None
+
+_no_full_screen_until = 0.0
+
+def refuse_if_full_screen():
+    global _no_full_screen_until
+    if time.monotonic() < _no_full_screen_until:
+        return
+    name = full_screen_app()
+    if name:
+        raise FLStudioError(f"A full-screen app is open ({name}), so FL Studio can't come to the front or "
+                            "use the mouse now. Try again once the user has closed or minimized it.")
+    _no_full_screen_until = time.monotonic() + NO_FULL_SCREEN_FOR
+
+def fl_is_in_front():
+    """Whether the window in front is one of FL Studio's (main window, box, menu, plugin window)"""
     front = user32.GetForegroundWindow()
-    if front not in handles:
-        raise FLStudioError(f"{window_title(front)!r} took the front from FL Studio, so the tool stopped "
-                            "before sending more keys.")
+    return bool(front) and is_fl_process(window_process(front)[1])
+
+def require_fl_in_front():
+    """Raise unless FL Studio is in front: keys and clicks go to the window in front, which may be a
+    game that just opened or wherever the user clicked. FL isn't brought back, so the user's typing
+    never lands in it."""
+    if not fl_is_in_front():
+        front = user32.GetForegroundWindow()
+        raise FLStudioError(f"{window_title(front).strip() or 'Another window'!r} is in front instead of FL "
+                            "Studio, so the tool stopped before sending keys or clicks there.")
 
 def fl_install_dir():
     return Path(window_process(fl_main_window()[0])[1]).parent
