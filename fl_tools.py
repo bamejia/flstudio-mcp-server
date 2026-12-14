@@ -961,8 +961,13 @@ class PlaylistMouse:
     def __exit__(self, kind, error, _):
         if kind:
             view_log(f"failed: {kind.__name__}: {error}")
-        self.exits.close()
-        view_log("done" + "".join(f"; warning: {w}" for w in self.warnings))
+        try:
+            self.exits.close()
+        except BaseException as exit_error:
+            view_log(f"putting the view back failed: {type(exit_error).__name__}: {exit_error}")
+            raise
+        finally:
+            view_log("done" + "".join(f"; warning: {w}" for w in self.warnings))
 
     def restore_name(self):
         """The target track's own name again while it has the token (rows can't be found by name
@@ -1226,8 +1231,8 @@ class PlaylistMouse:
     def zoom(self, steps):
         """zoom_view, keeping the zoom from before the first one and the steps not yet read on
         the ruler, for put_zoom_back (x_ticks is fresh wherever this is called)"""
-        if not hasattr(self, "start_zoom"):
-            self.start_zoom = self.x_ticks[2]
+        if not hasattr(self, "start_scale"):
+            self.start_scale = self.x_ticks[2]
         self.unread_steps += steps
         zoom_view(steps)
 
@@ -1236,7 +1241,7 @@ class PlaylistMouse:
         ruler can't be read now (the scale last read and the steps since). FL won't zoom out past
         where the whole song fits, so a view that was further out comes back only that far. Only
         warns: a failure here mustn't undo a finished clip."""
-        if not hasattr(self, "start_zoom"):
+        if not hasattr(self, "start_scale"):
             return
         try:
             self.per_tick()
@@ -1245,7 +1250,7 @@ class PlaylistMouse:
             read = False
             view_log(f"zoom back: no ruler read now ({error})")
         now = self.last_scale * ZOOM_STEP ** self.unread_steps
-        steps = round(math.log(self.start_zoom / now, ZOOM_STEP))
+        steps = round(math.log(self.start_scale / now, ZOOM_STEP))
         after = now if read else None
         try:
             if steps:
@@ -1256,15 +1261,15 @@ class PlaylistMouse:
                 after = self.per_tick()
         except FLStudioError as error:
             view_log(f"zoom back: {error}")
-        view_log(f"zoom back from {now:.4f} to {self.start_zoom:.4f} px a tick: {steps:+} steps, "
+        view_log(f"zoom back from {now:.4f} to {self.start_scale:.4f} px a tick: {steps:+} steps, "
                  f"then {'unread' if after is None else round(after, 4)}")
         if after is None:
             self.warnings.append("Couldn't check that the playlist's zoom is as it was"
                                  + (f" (zoomed it back {steps:+} steps)." if steps else "."))
-        elif after / self.start_zoom - 1 > 0.03:
+        elif after / self.start_scale - 1 > 0.03:
             self.warnings.append("FL wouldn't zoom the playlist back out as far as it was "
                                  "(it stops where the whole song fits).")
-        elif after / self.start_zoom - 1 < -0.03:
+        elif after / self.start_scale - 1 < -0.03:
             self.warnings.append("Couldn't zoom the playlist back in as far as it was.")
 
     def zoom_in(self, ticks, px):
@@ -2175,7 +2180,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
     names_before = collections.Counter(c["name"] for c in fl_request("get_channel_names"))
     rack_before = fl_request("rack_group")
     selection = fl_request("song_state")["selection_beats"]
-    tweaked = None
+    tweaked = view = None
     undo_start = fl_request("save_undo", name=UNDO_MARKER)
     try:
         target = insert_playlist_track(after, start_bar, undo_start) if after else to
@@ -2445,15 +2450,17 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                 return "".join(" " + w for w in rack_filter_back(rack_before))
             except Exception as rack_error:
                 return f" Couldn't check the channel rack's filter: {rack_error}"
+        # The view's warnings say what it couldn't put back (the playlist's zoom, say)
+        view_notes = "".join(" " + w for w in view.warnings) if view else ""
         try:
             steps = undo_through(UNDO_MARKER, undo_start)
         except FLStudioError as undo_error:
-            raise FLStudioError(f"{error} Then couldn't undo its steps: {undo_error}{rack_note()}") from error
+            raise FLStudioError(f"{error} Then couldn't undo its steps: {undo_error}{rack_note()}{view_notes}") from error
         if tweaked:
             fl_request("tweak", param=param, value=tweaked["before"], **args)
-        note = rack_note()
+        note = rack_note() + view_notes
         if steps > 1 or note:
-            undid = f" Undid its {steps - 1} step(s); FL is as before." if steps > 1 else ""
+            undid = f" Undid its {steps - 1} step(s){'.' if view_notes else '; FL is as before.'}" if steps > 1 else ""
             raise FLStudioError(f"{error}{undid}{note}") from error
         raise
     warnings += rack_filter_back(rack_before, created)
