@@ -338,17 +338,19 @@ def req_active_effect(track=None, slot=None):
             "focused": ui.getFocusedFormCaption()}
 
 def req_effect_windows(captions):
-    """[track, slot] of the mixer effects whose window has one of these captions (FL's open
-    plugin windows, as Windows lists them: the effect's name, then "(<mixer track name>)",
-    with an invisible marker character after each)"""
+    """[track, slot, caption] of the mixer effects whose window caption is one of these (FL's
+    open plugin windows, as Windows lists them: the effect's name, then "(<mixer track name>)",
+    with an invisible marker character after each; an instrument's window with the same name
+    and mixer track has the same caption)"""
+    captions = set(captions)
     found = []
     for t in range(last_mixer_track() + 1):
-        track = f"({mixer.getTrackName(t)})"
+        track = f"\ue5a0 ({mixer.getTrackName(t)})\ue5ff"
         for s in range(MIXER_SLOTS):
             if plugins.isValid(t, s):
-                name = plugins.getPluginName(t, s, True)
-                if any(c.startswith(name) and track in c for c in captions):
-                    found.append([t, s])
+                caption = plugins.getPluginName(t, s, True) + track
+                if caption in captions:
+                    found.append([t, s, caption])
     return found
 
 def req_channels_on(track):

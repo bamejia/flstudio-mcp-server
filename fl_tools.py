@@ -20,9 +20,9 @@ from mido import Message
 from fl_bridge import (CC_TEMPO_LSB, CC_TEMPO_MSB, CC_TEMPO_REPLY_LSB, CC_TEMPO_REPLY_MSB,
                        CC_TEMPO_REQUEST, FL_USER_DATA_DIR, INPUT_PORT_NAME, VK_CONTROL, VK_DOWN, VK_END,
                        VK_ESCAPE, VK_HOME, VK_L, VK_R, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP, FLStudioError,
-                       ensure_listener, fl_in_front, fl_install_dir, child_windows, class_name, click, cursor_kept,
+                       ensure_listener, fl_in_front, fl_install_dir, child_windows, click, cursor_kept,
                        fl_log, fl_main_window, fl_request, focus_kept, foreground_class, hover, fl_top_window,
-                       require_fl_in_front, fl_top_windows, fl_windows, open_in_fl, permissions, press_keys,
+                       require_fl_in_front, fl_forms, fl_top_windows, open_in_fl, permissions, press_keys,
                        require, run_export_notes,
                        save_permissions, drag, monitor_rect, screen_grab,
                        screen_colors, send, tempo_replies, type_text, uncovered, window_dpi, window_rect,
@@ -2514,33 +2514,40 @@ def open_folder(names):
     raise FLStudioError("Couldn't open a folder in FL Studio's browser.")
 
 def plugin_window_titles():
-    """Titles of FL Studio's open plugin windows (visible TPluginForm windows, docked or detached)"""
-    titles = []
-    for hwnd, title in fl_windows():
-        if class_name(hwnd) == "TPluginForm":
-            titles.append(title)
-        titles += [t for _, kind, t, _, visible in child_windows(hwnd) if visible and kind == "TPluginForm"]
-    return titles
+    """Titles of FL Studio's open plugin windows (effects' and instruments')"""
+    return [title for _, title in fl_forms("TPluginForm")]
 
-def open_effect_windows():
-    """[track, slot] of the mixer effects whose window is open"""
-    return fl_request("effect_windows", captions=plugin_window_titles())
+def effects_with_open_windows():
+    """[track, slot, caption] of the mixer effects whose window may be open (an instrument's
+    window with the same name and mixer track has the same caption)"""
+    titles = plugin_window_titles()
+    return fl_request("effect_windows", captions=titles) if titles else []
 
 def close_effect_windows():
     """Close FL's open mixer effect windows (ui.escape: FL must be in front): the browser loads
     into the slot of the effect whose window had focus last while that window is open, replacing
     it, even once another window has focus (the API then reports no active effect)."""
-    for track, slot in open_effect_windows():
-        name = focus_effect(track, slot, "its window wasn't closed (the new effect could replace it)")
+    for track, slot, caption in effects_with_open_windows():
+        # Focusing opens its window if the caption was an instrument's; counting the windows with
+        # that caption tells whether Esc closed it, whichever window has focus afterwards
+        focus_effect(track, slot, "its window wasn't closed (the new effect could replace it)")
+        count = plugin_window_titles().count(caption)
         require_fl_in_front()
         fl_request("ui", keys=["escape"])
-        time.sleep(0.3)
-        if fl_request("active_effect")["focused"].startswith(name):
+        if not plugin_window_closed(caption, count) and fl_request("active_effect")["active"] == [track, slot]:
             press_keys(VK_ESCAPE)  # the API's didn't close it
-            time.sleep(0.3)
-    if open_effect_windows():
-        raise FLStudioError("Couldn't close FL's open effect windows, so the new effect could replace one of "
-                            "those effects: close them and try again.")
+        if not plugin_window_closed(caption, count):
+            raise FLStudioError(f"Couldn't close the window of the effect in mixer track {track}'s slot {slot}, "
+                                "so the new effect could replace it: close it and try again.")
+
+def plugin_window_closed(caption, count):
+    """Whether fewer than count of FL's plugin windows have this caption, within half a second"""
+    deadline = time.time() + 0.5
+    while plugin_window_titles().count(caption) >= count:
+        if time.time() > deadline:
+            return False
+        time.sleep(0.1)
+    return True
 
 def assign_free_mixer_track(channel, warnings):
     """FL's Ctrl+L on one channel, through the API: routes it to the first free mixer track
@@ -2654,20 +2661,20 @@ def restore_after_load(previous, channel, route_back):
 
 def focus_effect(index, slot, failed="nothing was replaced"):
     """Make a mixer effect the active one (its window focused, opened if closed): FL's browser
-    loads into its slot. Returns its name; failed: the error's end if its window doesn't get focus."""
+    loads into its slot. failed: the error's end if its window doesn't get focus."""
     effect = fl_request("active_effect", track=index, slot=slot)
     time.sleep(0.3)
     if effect["active"] != [index, slot] or not fl_request("active_effect")["focused"].startswith(effect["name"]):
         raise FLStudioError(f"Couldn't focus the effect in mixer track {index}'s slot {slot}, so {failed}.")
-    return effect["name"]
 
 def add_effect(plugin: str, track: str, slot: int | None = None):
     """
     Add an effect from FL's plugin database to a mixer track's next free slot, or replace the
     effect in slot (0-9). plugin: name or its start, e.g. "fruity filter". track: as
     get_mixer_track. Returns the slot. FL's browser is walked to the plugin in the background
-    (folders passed are closed); FL then comes to the front for about a second (longer if it
-    must reread its browser for a new plugin) to close open effect windows and load.
+    (folders passed are closed); FL then comes to the front for about a second to load it
+    (plus about half a second per open effect window it closes first, and longer if it must
+    reread its browser for a new plugin).
     Adding selects a channel on that mixer track for a moment; with none there, one is routed
     there and back (3 undo steps).
     """
@@ -2872,10 +2879,8 @@ def link_on_track(before, track, links, seen):
 def channel_rack_rows():
     """(the channel rack window, its rows' rect), showing it first (it may be detached or docked)"""
     def find():
-        racks = [hwnd for hwnd, _ in fl_windows() if class_name(hwnd) == "TStepSeqForm"]
-        racks += [hwnd for hwnd, cls, _, _, visible in child_windows(fl_main_window()[0])
-                  if cls == "TStepSeqForm" and visible]
-        return racks[0] if racks else None
+        racks = fl_forms("TStepSeqForm")
+        return racks[0][0] if racks else None
     rack = wait_for(find, bool, 1.5)
     if not rack:
         raise FLStudioError("FL Studio's channel rack didn't show.")

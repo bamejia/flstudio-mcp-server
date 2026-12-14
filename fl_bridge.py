@@ -601,6 +601,16 @@ def fl_top_windows(cls):
             found.append(hwnd)
     return found
 
+def fl_forms(cls):
+    """(handle, title) of FL's open windows of a class: detached (top-level) or docked in one"""
+    forms = []
+    for hwnd, title in fl_windows():
+        if class_name(hwnd) == cls:
+            forms.append((hwnd, title))
+        forms += [(child, child_title) for child, child_cls, child_title, _, visible in child_windows(hwnd)
+                  if visible and child_cls == cls]
+    return forms
+
 def foreground_class():
     """Class name of the window that has the keyboard focus's top-level window"""
     return class_name(user32.GetForegroundWindow())
