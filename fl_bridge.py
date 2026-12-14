@@ -263,6 +263,7 @@ user32.GetWindow.restype = wintypes.HWND
 user32.GetForegroundWindow.restype = wintypes.HWND
 user32.IsIconic.argtypes = [wintypes.HWND]
 user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.RedrawWindow.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT), wintypes.HRGN, wintypes.UINT]
 user32.BringWindowToTop.argtypes = [wintypes.HWND]
 user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
@@ -487,6 +488,8 @@ MOUSEEVENTF_MOVE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP = 0x0001, 0x0002, 0x0
 MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP = 0x0008, 0x0010
 GA_ROOT = 2
 SW_HIDE, SW_SHOWNA = 0, 8
+# RedrawWindow: invalidate, erase, frame, children, paint now
+RDW_REPAINT = 0x1 | 0x4 | 0x400 | 0x80 | 0x100
 
 def class_name(hwnd):
     buffer = ctypes.create_unicode_buffer(64)
@@ -544,6 +547,9 @@ def uncovered(target_form):
     finally:
         for form in reversed(hidden):
             user32.ShowWindow(form, SW_SHOWNA)
+            # FL doesn't repaint a form shown behind its back: it would keep a stale picture
+            # (seen: the channel rack showing the playlist) until something redraws it
+            user32.RedrawWindow(form, None, None, RDW_REPAINT)
 
 @contextlib.contextmanager
 def cursor_kept():

@@ -8,6 +8,7 @@ import difflib
 import inspect
 import json
 import math
+import os
 import queue
 import re
 import sys
@@ -868,14 +869,36 @@ SNAP_MENU_HEIGHT, SNAP_MENU_EDGE, SNAP_MENU_SEP = 324, 1.6, 7.2  # px: whole men
 SNAP_MENU_SLACK = 12  # px its height may differ by (FL versions, themes) and still be read
 MENU_ROW_EXACT = 17.6  # a popup menu row, px at 100% (22 px at 125%)
 
+VIEW_LOG = Path(__file__).resolve().parent / "logs" / "playlist_view.log"
+VIEW_LOG_MAX = 300_000  # bytes; then it becomes playlist_view.log.1
+
+def view_log(message):
+    """A line in logs\\playlist_view.log (ruler reads, scrolls and zooms of the playlist mouse
+    tools, by process id), so a failure can be traced afterwards. Opened per line: more than one
+    server may write it (a file kept open can't be rotated on Windows). Never stdout: it carries
+    the MCP messages."""
+    try:
+        if VIEW_LOG.stat().st_size > VIEW_LOG_MAX:
+            VIEW_LOG.replace(VIEW_LOG.with_suffix(".log.1"))
+    except OSError:  # no log yet, or another server has it open this moment
+        pass
+    try:
+        VIEW_LOG.parent.mkdir(exist_ok=True)
+        with VIEW_LOG.open("a", encoding="utf-8") as log:
+            log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {os.getpid()} {message}\n")
+    except OSError:  # only a trace: never fail a tool over it
+        pass
+
 def zoom_view(steps):
     """Zoom the playlist in (> 0) or out by FL's zoom steps, then wait out its animation (~0.3 s:
     a ruler read during it is wrong)"""
+    view_log(f"zoom {steps:+}")
     fl_request("playlist_view", zoom=steps)
     time.sleep(0.6)
 
 def scroll_view(bar):
     """Scroll the playlist so a bar (1 = song start) is at its left edge; FL animates it too"""
+    view_log(f"scroll to bar {bar}")
     fl_request("playlist_view", bar=bar)
     time.sleep(0.5)
 
@@ -901,11 +924,12 @@ def menu_highlight(rect, scale):
 
 class PlaylistMouse:
     """FL in front, the playlist scrolled to a bar and track, the target track renamed to
-    ROW_TOKEN, covering FL windows hidden as needed; everything is put back on exit"""
+    ROW_TOKEN, covering FL windows hidden as needed; everything (zoom too) is put back on exit"""
 
     def __init__(self, track, bar, pattern=None):
         self.track, self.bar, self.pattern = track, bar, pattern
         self.warnings = []
+        self.unread_steps = 0  # zoom steps sent since the ruler was last read (put_zoom_back)
 
     def __enter__(self):
         require("mouse", "focus")
@@ -922,7 +946,11 @@ class PlaylistMouse:
             self.exits.callback(self.restore_name)
             self.ppq, self.ppb = view["ppq"], view["ppb"]
             self.form, self.grid, self.names_x = playlist_layout()
+            view_log(f"start: track {self.track}, bar {self.bar}, the user's bar {view['vis_bar']}, grid {self.grid}, "
+                     f"{self.ppb} ticks a bar")
             self.clear = self.exits.enter_context(uncovered(self.form))
+            # Runs while covering windows are still hidden: it reads the ruler
+            self.exits.callback(self.put_zoom_back)
             # A hint left from before (this track's name, say) would fool row(): clear it
             fl_request("ui", hint="")
         except BaseException:
@@ -930,8 +958,11 @@ class PlaylistMouse:
             raise
         return self
 
-    def __exit__(self, *exc):
+    def __exit__(self, kind, error, _):
+        if kind:
+            view_log(f"failed: {kind.__name__}: {error}")
         self.exits.close()
+        view_log("done" + "".join(f"; warning: {w}" for w in self.warnings))
 
     def restore_name(self):
         """The target track's own name again while it has the token (rows can't be found by name
@@ -958,36 +989,57 @@ class PlaylistMouse:
         return text
 
     def x_of(self, ticks):
-        """The x of a time in the grid (a tick's first pixel), from two times read on the ruler
-        (once; FL animates zooms and scrolls, so until three reads agree)"""
+        """The x of a time in the grid (a tick's first pixel), from the times read on the ruler at
+        three spots (once). The three must fit one scale: a hint FL hadn't rewritten yet for a
+        spot gives a wrong one, and a wrong scale sends scrolls and zooms far off."""
         if not hasattr(self, "x_ticks"):
             left, top, right, _ = self.grid
-            xs = (left + (right - left) * 0.1, right - (right - left) * 0.1)
-            reads = []
-            for _ in range(20):
-                reads.append([hint_ticks(self.hint(x, top + 8), self.ppq, self.ppb) for x in xs])
-                if len(reads) >= 3 and reads[-1] == reads[-2] == reads[-3]:
-                    read = reads[-1]
+            for attempt in range(3):
+                if attempt:
+                    fl_request("ui", hint="")  # a stale hint may have been read
+                    time.sleep(0.2)
+                xs = [left + (right - left) * share for share in (0.1, 0.5, 0.9)]
+                read = self.ruler_times(xs, top + 8)
+                fits = None not in read and read[0] < read[1] < read[2]
+                if fits:
+                    per_tick = (xs[2] - xs[0]) / (read[2] - read[0])
+                    if per_tick >= 1.5:
+                        # A tick spans pixels (zoomed in far): where each read tick starts, else up to a tick off
+                        xs = [self.tick_start(x, seen, top + 8, per_tick) for x, seen in zip(xs, read)]
+                        per_tick = (xs[2] - xs[0]) / (read[2] - read[0])
+                    # The middle time where the outer two put it, to about a pixel
+                    fits = abs(xs[0] + (read[1] - read[0]) * per_tick - xs[1]) <= 2
+                view_log(f"ruler at x {[round(x) for x in xs]}: ticks {read}"
+                         + (f", {per_tick:.4f} px a tick" if fits else ", don't fit one scale"))
+                if fits:
                     break
-                time.sleep(0.1)
             else:
-                raise FLStudioError("The playlist's view kept moving (zoom or scroll).")
-            if None in read or read[0] == read[1]:
-                raise FLStudioError("Couldn't read the playlist's time scale from FL's hint bar.")
-            per_tick = (xs[1] - xs[0]) / (read[1] - read[0])
-            if per_tick >= 1.5:
-                # A tick spans pixels (zoomed in far): where each read tick starts, else up to a tick off
-                xs = list(xs)
-                for i, seen in enumerate(read):
-                    x = round(xs[i])
-                    for _ in range(math.ceil(per_tick) + 1):  # at most a tick's width
-                        if hint_ticks(self.hint(x - 1, top + 8), self.ppq, self.ppb) != seen:
-                            break
-                        x -= 1
-                    xs[i] = x
-            self.x_ticks = (xs[0], read[0], (xs[1] - xs[0]) / (read[1] - read[0]))
+                raise FLStudioError("Couldn't read the playlist's time scale from FL's hint bar (ticks "
+                                    f"{read} at x {[round(x) for x in xs]}).")
+            self.x_ticks = (xs[0], read[0], per_tick)
+            self.last_scale, self.unread_steps = per_tick, 0  # for put_zoom_back
         x0, t0, per_tick = self.x_ticks
         return x0 + (ticks - t0) * per_tick
+
+    def ruler_times(self, xs, y):
+        """The times (ticks, None where not a time) FL's hint shows on the ruler at xs, once three
+        rounds agree (FL animates zooms and scrolls)"""
+        reads = []
+        for _ in range(20):
+            reads.append([hint_ticks(self.hint(x, y), self.ppq, self.ppb) for x in xs])
+            if len(reads) >= 3 and reads[-1] == reads[-2] == reads[-3]:
+                return reads[-1]
+            time.sleep(0.1)
+        raise FLStudioError("The playlist's view kept moving (zoom or scroll).")
+
+    def tick_start(self, x, seen, y, per_tick):
+        """The first pixel of the tick the ruler shows at x (a tick spans pixels, zoomed in far)"""
+        x = round(x)
+        for _ in range(math.ceil(per_tick) + 1):  # at most a tick's width
+            if hint_ticks(self.hint(x - 1, y), self.ppq, self.ppb) != seen:
+                break
+            x -= 1
+        return x
 
     def per_tick(self):
         """Pixels per tick, read from the ruler again (after a zoom or scroll)"""
@@ -1105,19 +1157,29 @@ class PlaylistMouse:
             x = self.nudged(x, ticks - shown)
         return x
 
-    def scroll_to(self, ticks):
-        """Scroll so a time shows, by whole bars (FL's API), the bar before its own at the left
-        edge when both fit; where a bar is wider than the grid, scroll_fine"""
+    def bar_left(self, ticks):
+        """The bar (0 = the song's first) to put at the grid's left edge so a time shows, the bar
+        before its own when both fit; None where a bar is wider than the grid"""
         span = (self.grid[2] - self.grid[0]) / self.x_ticks[2]  # ticks the grid shows
         margin = max(6 / self.x_ticks[2], span * 0.05)
         bar = ticks // self.ppb
         for left in (bar - 1, bar):
             if left >= 0 and left * self.ppb + margin <= ticks <= left * self.ppb + span - margin:
-                break
-        else:
-            if ticks >= margin:
-                return self.scroll_fine(ticks)
-            left = 0
+                return left
+        return 0 if ticks < margin else None
+
+    def scroll_to(self, ticks):
+        """Scroll so a time shows, by whole bars (FL's API); where a bar is wider than the grid,
+        scroll_fine, after reading the scale again (a misread one would zoom FL far off)"""
+        left = self.bar_left(ticks)
+        if left is None:
+            was = self.x_ticks[2]
+            self.per_tick()
+            view_log(f"to {ticks} ticks: a bar is wider than the grid at {was:.4f} px a tick; read again: "
+                     f"{self.x_ticks[2]:.4f}")
+            left = self.bar_left(ticks)
+        if left is None:
+            return self.scroll_fine(ticks)
         scroll_view(left + 1)
         self.per_tick()
 
@@ -1135,51 +1197,92 @@ class PlaylistMouse:
         steps = next((k for k in range(1, MAX_ZOOM) if nearest(span * ZOOM_STEP ** k)[1] < span * 0.3), None)
         if steps is None:
             raise FLStudioError(f"Couldn't scroll the playlist to {tick_text(ticks, self.ppq, self.ppb)}.")
-        zoom_view(-steps)
+        self.make_room(steps, now)
+        self.zoom(-steps)
         out = self.per_tick()
         taken = round(math.log(now / out, ZOOM_STEP))  # FL may zoom out less (where the whole song fits)
         scroll_view(nearest(width / out)[0] + 1)
         if taken:
-            zoom_view(taken)
-        if abs(self.per_tick() / now - 1) > 0.03:
-            raise FLStudioError("The playlist's zoom changed while scrolling it.")
+            self.zoom(taken)
+        after = self.per_tick()
+        view_log(f"fine scroll to {ticks} ticks: {now:.4f} px a tick, {steps} steps out to {out:.4f}, "
+                 f"{taken} back in to {after:.4f}")
+        if abs(after / now - 1) > 0.03:
+            raise FLStudioError(f"The playlist's zoom changed while scrolling it ({now:.3f} px a tick before, "
+                                f"{after:.3f} after; {steps} zoom steps out, {taken} back in).")
+
+    def make_room(self, steps, per_tick):
+        """Before zooming out steps from per_tick: FL zooms about the view's middle and won't show
+        time before 0 (it zooms out less instead), so scroll far enough from time 0 first (always,
+        when the view's left edge isn't known)"""
+        room = (ZOOM_STEP ** steps - 1) / 2 * (self.grid[2] - self.grid[0]) / per_tick  # ticks added each side
+        if hasattr(self, "x_ticks"):
+            x0, t0, _ = self.x_ticks
+            if t0 + (self.grid[0] - x0) / per_tick >= room:  # the ticks at the view's left edge
+                return
+        scroll_view(math.ceil(room / self.ppb) + 1)
+
+    def zoom(self, steps):
+        """zoom_view, keeping the zoom from before the first one and the steps not yet read on
+        the ruler, for put_zoom_back (x_ticks is fresh wherever this is called)"""
+        if not hasattr(self, "start_zoom"):
+            self.start_zoom = self.x_ticks[2]
+        self.unread_steps += steps
+        zoom_view(steps)
+
+    def put_zoom_back(self):
+        """On exit, after any zoom: the zoom from before it again, by FL's API, so also when the
+        ruler can't be read now (the scale last read and the steps since). FL won't zoom out past
+        where the whole song fits, so a view that was further out comes back only that far. Only
+        warns: a failure here mustn't undo a finished clip."""
+        if not hasattr(self, "start_zoom"):
+            return
+        try:
+            self.per_tick()
+            read = True
+        except FLStudioError as error:
+            read = False
+            view_log(f"zoom back: no ruler read now ({error})")
+        now = self.last_scale * ZOOM_STEP ** self.unread_steps
+        steps = round(math.log(self.start_zoom / now, ZOOM_STEP))
+        after = now if read else None
+        try:
+            if steps:
+                after = None
+                if steps < 0:
+                    self.make_room(-steps, now)
+                zoom_view(steps)
+                after = self.per_tick()
+        except FLStudioError as error:
+            view_log(f"zoom back: {error}")
+        view_log(f"zoom back from {now:.4f} to {self.start_zoom:.4f} px a tick: {steps:+} steps, "
+                 f"then {'unread' if after is None else round(after, 4)}")
+        if after is None:
+            self.warnings.append("Couldn't check that the playlist's zoom is as it was"
+                                 + (f" (zoomed it back {steps:+} steps)." if steps else "."))
+        elif after / self.start_zoom - 1 > 0.03:
+            self.warnings.append("FL wouldn't zoom the playlist back out as far as it was "
+                                 "(it stops where the whole song fits).")
+        elif after / self.start_zoom - 1 < -0.03:
+            self.warnings.append("Couldn't zoom the playlist back in as far as it was.")
 
     def zoom_in(self, ticks, px):
         """Zoom in (FL's zoom steps, ZOOM_STEP each) until a span of ticks is at least px wide;
-        zoomed back out on exit. FL won't zoom out past where the whole song fits, so a view
-        that was further out comes back only that far (a warning)."""
-        before = now = self.per_tick()
-        zoomed, left = 0, None  # zoom steps taken; ticks at the view's left edge after them
-
-        def back():
-            if zoomed:
-                # FL zooms about the view's middle and won't show time before 0 (it zooms out less
-                # instead), so first scroll back to where zooming in left the view, and at least
-                # far enough from time 0 for the zoomed-out view
-                room = (ZOOM_STEP ** zoomed - 1) / 2 * (self.grid[2] - self.grid[0]) / now
-                scroll_view(math.ceil(max(left or 0, room) / self.ppb) + 1)
-                zoom_view(-zoomed)
-                try:  # only a check: a failed read mustn't undo a finished clip
-                    off = abs(self.per_tick() / before - 1) > 0.02
-                except FLStudioError:
-                    off = True
-                if off:
-                    self.warnings.append("FL wouldn't zoom the playlist back out as far as it was "
-                                         "(it stops where the whole song fits).")
-        self.exits.callback(back)
+        put back on exit (put_zoom_back)"""
+        now = self.per_tick()
+        zoomed = 0  # zoom steps taken
         while now * ticks < px:
             if zoomed >= MAX_ZOOM:
                 raise FLStudioError("Couldn't zoom the playlist in far enough for points that close.")
             steps = min(MAX_ZOOM - zoomed, max(1, math.ceil(math.log(px / (now * ticks), ZOOM_STEP))))
-            zoom_view(steps)
+            self.zoom(steps)
             was, now = now, self.per_tick()
             taken = round(math.log(now / was, ZOOM_STEP))  # FL stops at its closest zoom
-            zoomed, left = zoomed + taken, None
+            zoomed += taken
+            view_log(f"zoom in for {px:.1f} px over {ticks} ticks: {was:.4f} -> {now:.4f} px a tick")
             if taken < steps and now * ticks < px:
                 raise FLStudioError(f"FL's playlist zooms in no further ({now:.1f} px a tick): these points are "
                                     "too close together.")
-            x0, t0, per_tick = self.x_ticks
-            left = t0 + (self.grid[0] - x0) / per_tick
 
     def row(self):
         """(top, bottom) y of the target track's row: scan the track names column for the
