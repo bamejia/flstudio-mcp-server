@@ -28,14 +28,6 @@ from fl_bridge import (CC_TEMPO_LSB, CC_TEMPO_MSB, CC_TEMPO_REPLY_LSB, CC_TEMPO_
                        screen_colors, send, tempo_replies, type_text, uncovered, window_dpi, window_rect,
                        window_title, mouse_parked, fl_is_in_front, ask_before_sound)
 
-# Drum sound MIDI notes
-KICK = 36      # C1
-SNARE = 38     # D1
-CLAP = 39      # D#1
-CLOSED_HAT = 42  # F#1
-OPEN_HAT = 46  # A#1
-
-
 
 def list_midi_ports():
     """Names of the MIDI output ports."""
@@ -99,33 +91,6 @@ def record(on: bool = True):
     transport_request("record", lambda s: s["recording"] == on, on=on)
     return "on" if on else "off"
 
-def int_to_midi_bytes(value):
-    """
-    Convert an integer value into an array of MIDI-compatible bytes (7-bit values)
-
-    Args:
-        value (int): The integer value to convert
-
-    Returns:
-        list: Array of MIDI bytes (each 0-127)
-    """
-    if value < 0:
-        print("Warning: Negative values not supported, converting to positive", file=sys.stderr)
-        value = abs(value)
-
-    # Special case for zero
-    if value == 0:
-        return [0]
-
-    # Convert to MIDI bytes (7-bit values, MSB first)
-    midi_bytes = []
-    while value > 0:
-        # Extract the lowest 7 bits and prepend to array
-        midi_bytes.insert(0, value & 0x7F)  # 0x7F = 127 (binary: 01111111)
-        # Shift right by 7 bits
-        value >>= 7
-
-    return midi_bytes
 
 def change_tempo(bpm: float):
     """Set the tempo (bpm 20-999, rounded to whole BPM). Returns the tempo FL reports."""
@@ -263,7 +228,6 @@ def labels(items, name_key, id_key):
     names = [item[name_key] for item in items]
     return [n if names.count(n) == 1 else f"{n} #{item[id_key]}" for n, item in zip(names, items)]
 
-NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 # Piano roll note properties at their defaults are left out of results to save space
 NOTE_DEFAULTS = {"velocity": 100, "pan": 0.5, "release": 0.5, "fcut": 0.5, "fres": 0.5, "pitchofs": 0,
                  "color": 0, "slide": False, "porta": False, "muted": False}
@@ -918,7 +882,7 @@ def scroll_view(bar):
 def menu_highlight(rect, scale):
     """(top, bottom) of an open FL popup menu's highlighted row (the dark run down its right edge),
     or None"""
-    left, top, right, bottom = rect
+    _, top, right, bottom = rect
     x = right - round(6 * scale)
     color = screen_grab(x, top, x + 1, bottom)
     light = [sum(color(x, y)) for y in range(top, bottom)]
@@ -1073,7 +1037,7 @@ class PlaylistMouse:
         API sets only the main snap, which the playlist follows only when its snap is Main); the
         user's item is put back on exit (a click on the row that was highlighted). Home + Down per
         item picks (no API picks a menu item; ui.down moves)."""
-        rect, middle, item = self.snap_menu()
+        _, middle, item = self.snap_menu()
         if item == mode:
             close_boxes()
             return
@@ -1239,7 +1203,7 @@ class PlaylistMouse:
         raise FLStudioError(f"Couldn't find playlist track {self.track}'s row.")
 
     def find_row(self):
-        _, top, _, bottom = self.grid
+        bottom = self.grid[3]
         is_target = lambda y: track_hint(self.hint(self.names_x, y))[0] == ROW_TOKEN
         y = self.token_y()
 
@@ -1480,7 +1444,7 @@ class ArrangementMenu:
         if not popup:
             raise FLStudioError("The Current Arrangement menu didn't open.")
         time.sleep(0.1)  # drawn
-        left, top, right, bottom = window_rect(popup)
+        left, top, _, bottom = window_rect(popup)
         scale = window_dpi(popup) / 96
         runs = [run for run in color_runs(screen_colors(left + round(3 * scale), range(top, bottom)))
                 if run[1] - run[0] >= 10 * scale]
@@ -3099,14 +3063,10 @@ def send_melody(notes_data, ok: bool = False):
     time.sleep(0.01)
 
     # Send all MIDI data values
-    for i, value in enumerate(midi_data):
+    for value in midi_data:
         midi_note(value)
-        #time.sleep(0.1)
-        #print(f"Sent MIDI value {i+1}/{len(midi_data)}: {value}")
 
     midi_note(127)
-
-    #print(f"Melody transfer complete: {len(notes)} notes sent")
     return f"Melody successfully transferred: {len(notes)} notes ({len(midi_data)} MIDI values) sent to FL Studio"
 
 def send_midi_note(note: int, velocity: int = 1, duration: float = 0.01, ok: bool = False):
@@ -3123,7 +3083,6 @@ def midi_note(note, velocity=1, duration=0.01):
     """Send a MIDI note on, then off after duration seconds"""
     note_on = Message('note_on', note=note, velocity=velocity)
     send(note_on)
-    #print(f"Sent MIDI note {note} (on), velocity {velocity}")
     time.sleep(duration)
     note_off = Message('note_off', note=note, velocity=0)
     send(note_off)
