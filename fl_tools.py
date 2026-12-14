@@ -1163,7 +1163,8 @@ class PlaylistMouse:
         span = (self.grid[2] - self.grid[0]) / self.x_ticks[2]  # ticks the grid shows
         margin = max(6 / self.x_ticks[2], span * 0.05)
         bar = ticks // self.ppb
-        for left in (bar - 1, bar):
+        # Zoomed far out the margin can span bars: then a bar further left keeps the time clear of it
+        for left in (min(bar - 1, int((ticks - margin) // self.ppb)), bar):
             if left >= 0 and left * self.ppb + margin <= ticks <= left * self.ppb + span - margin:
                 return left
         return 0 if ticks < margin else None
