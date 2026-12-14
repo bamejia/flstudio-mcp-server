@@ -2385,8 +2385,9 @@ def wait_for(read, done, timeout):
 # Plugins load the way FL's browser loads them. An instrument's .fst from the plugin
 # database, opened in FL, becomes a new channel. An effect's .fst opened that way always
 # goes to Master, so the browser is walked to it instead (ui.toggleBrowserNode opens a
-# folder) and ui.enter (only while FL is the active app) loads it into the active effect's
-# slot (replacing it), else into the next free slot of the selected channel's mixer track
+# folder) and ui.enter (only while FL is the active app) loads it into the slot of the effect
+# whose window had focus last, while that window is open (replacing the effect), else into
+# the next free slot of the selected channel's mixer track
 # (not the selected mixer track; no channel selected: nothing loads). The browser's
 # "Plugin database" is the user's folder only (its Installed folder has every plugin FL's
 # plugin scan found); FL's own folder has every native's .fst.
@@ -2512,27 +2513,34 @@ def open_folder(names):
             browser(move=-1)
     raise FLStudioError("Couldn't open a folder in FL Studio's browser.")
 
-def close_active_effects(first):
-    """Close the focused mixer effect windows (ui.escape: FL must be in front), since the browser
-    loads into the active effect's slot, replacing it (into the next free slot when there's none).
-    first: [track, slot] of the effect active before the browser took focus (which hides it from
-    the API), or None."""
-    if first is not None:
-        fl_request("active_effect", track=first[0], slot=first[1])
-    for _ in range(MIXER_SLOTS):
-        effect = fl_request("active_effect", focus=True)
-        if effect["active"] is None:
-            return
-        time.sleep(0.3)
+def plugin_window_titles():
+    """Titles of FL Studio's open plugin windows (visible TPluginForm windows, docked or detached)"""
+    titles = []
+    for hwnd, title in fl_windows():
+        if class_name(hwnd) == "TPluginForm":
+            titles.append(title)
+        titles += [t for _, kind, t, _, visible in child_windows(hwnd) if visible and kind == "TPluginForm"]
+    return titles
+
+def open_effect_windows():
+    """[track, slot] of the mixer effects whose window is open"""
+    return fl_request("effect_windows", captions=plugin_window_titles())
+
+def close_effect_windows():
+    """Close FL's open mixer effect windows (ui.escape: FL must be in front): the browser loads
+    into the slot of the effect whose window had focus last while that window is open, replacing
+    it, even once another window has focus (the API then reports no active effect)."""
+    for track, slot in open_effect_windows():
+        name = focus_effect(track, slot, "its window wasn't closed (the new effect could replace it)")
         require_fl_in_front()
-        if not fl_request("active_effect")["focused"].startswith(effect["name"]):
-            break  # its window didn't get focus: Esc would close something else
         fl_request("ui", keys=["escape"])
         time.sleep(0.3)
-        if fl_request("active_effect")["focused"].startswith(effect["name"]):
+        if fl_request("active_effect")["focused"].startswith(name):
             press_keys(VK_ESCAPE)  # the API's didn't close it
             time.sleep(0.3)
-    raise FLStudioError("Couldn't close the focused effect's window, so the new effect would replace it.")
+    if open_effect_windows():
+        raise FLStudioError("Couldn't close FL's open effect windows, so the new effect could replace one of "
+                            "those effects: close them and try again.")
 
 def assign_free_mixer_track(channel, warnings):
     """FL's Ctrl+L on one channel, through the API: routes it to the first free mixer track
@@ -2644,12 +2652,14 @@ def restore_after_load(previous, channel, route_back):
             problems.append(f"Couldn't put back the selection or routing: {error}")
     return problems
 
-def focus_effect(index, slot):
-    """Make a mixer effect the active one (its window focused): FL's browser loads into its slot"""
+def focus_effect(index, slot, failed="nothing was replaced"):
+    """Make a mixer effect the active one (its window focused, opened if closed): FL's browser
+    loads into its slot. Returns its name; failed: the error's end if its window doesn't get focus."""
     effect = fl_request("active_effect", track=index, slot=slot)
     time.sleep(0.3)
     if effect["active"] != [index, slot] or not fl_request("active_effect")["focused"].startswith(effect["name"]):
-        raise FLStudioError(f"Couldn't focus the effect in mixer track {index}'s slot {slot}, so nothing was replaced.")
+        raise FLStudioError(f"Couldn't focus the effect in mixer track {index}'s slot {slot}, so {failed}.")
+    return effect["name"]
 
 def add_effect(plugin: str, track: str, slot: int | None = None):
     """
@@ -2657,7 +2667,7 @@ def add_effect(plugin: str, track: str, slot: int | None = None):
     effect in slot (0-9). plugin: name or its start, e.g. "fruity filter". track: as
     get_mixer_track. Returns the slot. FL's browser is walked to the plugin in the background
     (folders passed are closed); FL then comes to the front for about a second (longer if it
-    must reread its browser for a new plugin) to close the focused effect's window and load.
+    must reread its browser for a new plugin) to close open effect windows and load.
     Adding selects a channel on that mixer track for a moment; with none there, one is routed
     there and back (3 undo steps).
     """
@@ -2681,7 +2691,6 @@ def add_effect(plugin: str, track: str, slot: int | None = None):
     try:
         # The walk needs no focus; FL comes to the front after it, before the routing below, so
         # a refusal leaves no undo steps
-        active = fl_request("active_effect")["active"]  # before the browser takes focus
         fl_request("select", focus="browser")
         time.sleep(0.2)
         walk_failed = False
@@ -2697,7 +2706,7 @@ def add_effect(plugin: str, track: str, slot: int | None = None):
                 browser_keys(VK_CONTROL, VK_R)
                 time.sleep(1.5)
                 walk_browser(path)
-            close_active_effects(active)
+            close_effect_windows()
             fl_request("select", focus="browser")
             time.sleep(0.2)
             if browser()["items"][0][0].lower() != parts[-1].lower():

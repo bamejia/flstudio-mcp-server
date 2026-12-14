@@ -327,18 +327,29 @@ def req_free_mixer_track():
             return t
     return None
 
-def req_active_effect(focus=False, track=None, slot=None):
+def req_active_effect(track=None, slot=None):
     """The mixer effect whose window has focus ([track, slot], its name) or None, and the
-    focused FL window's caption; focus focuses that effect's window (to close it with
-    ui.escape: browser loads replace the active effect), or the given track and slot's. While
-    the browser has focus this says None, yet a load still replaces the effect active before."""
+    focused FL window's caption; track and slot focus that slot's effect window first (opening
+    it). While another window has focus this says None, though effect windows may be open."""
     if track is not None:
         mixer.focusEditor(find_mixer_track(track), slot)
     active = mixer.getActiveEffectIndex()
-    if active is not None and focus:
-        mixer.focusEditor(*active)
     return {"active": active, "name": plugins.getPluginName(*active, True) if active is not None else None,
             "focused": ui.getFocusedFormCaption()}
+
+def req_effect_windows(captions):
+    """[track, slot] of the mixer effects whose window has one of these captions (FL's open
+    plugin windows, as Windows lists them: the effect's name, then "(<mixer track name>)",
+    with an invisible marker character after each)"""
+    found = []
+    for t in range(last_mixer_track() + 1):
+        track = f"({mixer.getTrackName(t)})"
+        for s in range(MIXER_SLOTS):
+            if plugins.isValid(t, s):
+                name = plugins.getPluginName(t, s, True)
+                if any(c.startswith(name) and track in c for c in captions):
+                    found.append([t, s])
+    return found
 
 def req_channels_on(track):
     """Indices of the channels routed to a mixer track"""
@@ -986,6 +997,7 @@ REQUEST_HANDLERS = {
     "browser": req_browser,
     "ui": req_ui,
     "active_effect": req_active_effect,
+    "effect_windows": req_effect_windows,
     "channels_on": req_channels_on,
     "get_channel": req_get_channel,
     "prepare_piano_roll": req_prepare_piano_roll,
