@@ -156,7 +156,8 @@ Tags:
   database. It can also route the channel to a free mixer track, or make it an instrument
   track ([M]). [F]
 - `add_effect(plugin, track, slot)`: add an effect to a mixer track's next free slot, or
-  replace the effect in a slot. [F]
+  replace the effect in a slot. FL's browser is walked to the plugin in the background; FL
+  comes to the front for about a second to load it. [F]
 
 **Playlist, arrangements, instrument tracks** [F] [M]
 - `place_pattern(pattern, bar, track)`: place a pattern clip in the playlist.
@@ -227,7 +228,8 @@ and temporarily rename the target playlist track. They put all of this back when
 - **ExportNotes must be FL's last-run piano roll script.** FL forgets this when it restarts:
   until you run Tools > Scripting > ExportNotes once by hand, the note tools time out.
 - Note tools and mouse tools take FL's focus for a moment, and they take seconds: about
-  2.5 s to place a clip, 4-8 s for an arrangement action, 4-5 s to add an effect.
+  2.5 s to place a clip, 4-8 s for an arrangement action, about 4 s to add an effect (FL is
+  in front for only 0.5-2 s of that).
 - If FL's Settings window is open, it takes keyboard focus, and `add_effect` (which works in
   FL's browser) fails until you close it.
 - `add_instrument` / `add_effect` only find plugins that have an `.fst` file in FL's plugin
