@@ -43,11 +43,7 @@ SYSEX_REPLY = 0x02    # FL -> server: {"id", "ok", "result" | "error"}
 SYSEX_REQUEST = 0x10  # server -> FL: {"id", "cmd", "args"}
 SYSEX_CHUNK_SIZE = 200
 
-# Define custom MIDI CC messages for direct step sequencer grid control
-CC_SELECT_CHANNEL = 100  # Select which channel to edit
-CC_SELECT_STEP = 110     # Select which step to edit
-CC_TOGGLE_STEP = 111     # Toggle the selected step on/off
-CC_STEP_VELOCITY = 112   # Set velocity for the selected step
+# MIDI CCs for tempo
 CC_TEMPO_MSB = 113       # Tempo BPM, high 7 bits
 CC_TEMPO_LSB = 114       # Tempo BPM, low 7 bits (applies the tempo)
 CC_TEMPO_REQUEST = 115   # Ask FL Studio for the current tempo
@@ -568,7 +564,7 @@ def park_spot():
     spots = [(width - 1, height - 1), (0, height - 1), (width - 1, 0), (0, 0)]
     taskbar = user32.FindWindowW("Shell_TrayWnd", None)
     if taskbar:
-        left, top, right, bottom = window_rect(taskbar)
+        left, top, _, bottom = window_rect(taskbar)
         spots.insert(0, (left + 2, (top + bottom) // 2))
     return next((spot for spot in spots if (hwnd := user32.WindowFromPoint(wintypes.POINT(*spot)))
                  and user32.GetAncestor(hwnd, GA_ROOT) not in fl), None)
