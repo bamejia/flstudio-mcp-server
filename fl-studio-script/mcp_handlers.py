@@ -345,10 +345,10 @@ def req_effect_windows(captions):
     captions = set(captions)
     found = []
     for t in range(last_mixer_track() + 1):
-        track = f"\ue5a0 ({mixer.getTrackName(t)})\ue5ff"
+        suffix = f"\ue5a0 ({mixer.getTrackName(t)})\ue5ff"
         for s in range(MIXER_SLOTS):
             if plugins.isValid(t, s):
-                caption = plugins.getPluginName(t, s, True) + track
+                caption = plugins.getPluginName(t, s, True) + suffix
                 if caption in captions:
                     found.append([t, s, caption])
     return found

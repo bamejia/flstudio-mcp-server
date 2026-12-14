@@ -2530,13 +2530,16 @@ def close_effect_windows():
     for track, slot, caption in effects_with_open_windows():
         # Focusing opens its window if the caption was an instrument's; counting the windows with
         # that caption tells whether Esc closed it, whichever window has focus afterwards
-        focus_effect(track, slot, "its window wasn't closed (the new effect could replace it)")
+        focus_effect(track, slot, "its window wasn't closed and the new effect could replace it: close it and "
+                                  "try again")
         count = plugin_window_titles().count(caption)
         require_fl_in_front()
         fl_request("ui", keys=["escape"])
-        if not plugin_window_closed(caption, count) and fl_request("active_effect")["active"] == [track, slot]:
+        closed = plugin_window_closed(caption, count)
+        if not closed and fl_request("active_effect")["active"] == [track, slot]:
             press_keys(VK_ESCAPE)  # the API's didn't close it
-        if not plugin_window_closed(caption, count):
+            closed = plugin_window_closed(caption, count)
+        if not closed:
             raise FLStudioError(f"Couldn't close the window of the effect in mixer track {track}'s slot {slot}, "
                                 "so the new effect could replace it: close it and try again.")
 
@@ -2659,13 +2662,13 @@ def restore_after_load(previous, channel, route_back):
             problems.append(f"Couldn't put back the selection or routing: {error}")
     return problems
 
-def focus_effect(index, slot, failed="nothing was replaced"):
+def focus_effect(index, slot, consequence="nothing was replaced"):
     """Make a mixer effect the active one (its window focused, opened if closed): FL's browser
-    loads into its slot. failed: the error's end if its window doesn't get focus."""
+    loads into its slot. consequence: the error's end if its window doesn't get focus."""
     effect = fl_request("active_effect", track=index, slot=slot)
     time.sleep(0.3)
     if effect["active"] != [index, slot] or not fl_request("active_effect")["focused"].startswith(effect["name"]):
-        raise FLStudioError(f"Couldn't focus the effect in mixer track {index}'s slot {slot}, so {failed}.")
+        raise FLStudioError(f"Couldn't focus the effect in mixer track {index}'s slot {slot}, so {consequence}.")
 
 def add_effect(plugin: str, track: str, slot: int | None = None):
     """
@@ -2673,8 +2676,8 @@ def add_effect(plugin: str, track: str, slot: int | None = None):
     effect in slot (0-9). plugin: name or its start, e.g. "fruity filter". track: as
     get_mixer_track. Returns the slot. FL's browser is walked to the plugin in the background
     (folders passed are closed); FL then comes to the front for about a second to load it
-    (plus about half a second per open effect window it closes first, and longer if it must
-    reread its browser for a new plugin).
+    (longer if it must reread its browser for a new plugin), first closing every open mixer
+    effect window (about half a second each).
     Adding selects a channel on that mixer track for a moment; with none there, one is routed
     there and back (3 undo steps).
     """
