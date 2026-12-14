@@ -2384,8 +2384,9 @@ def wait_for(read, done, timeout):
 
 # Plugins load the way FL's browser loads them. An instrument's .fst from the plugin
 # database, opened in FL, becomes a new channel. An effect's .fst opened that way always
-# goes to Master, so the browser is walked to it instead (Right opens a folder) and Enter
-# loads it into the active effect's slot (replacing it), else into the next free slot of
+# goes to Master, so the browser is walked to it instead (API: ui node=1 opens a folder) and
+# ui.enter (only while FL is the active app) loads it into the active effect's slot (replacing
+# it), else into the next free slot of
 # the selected channel's mixer track (not the selected mixer track; no channel selected:
 # nothing loads). The browser's "Plugin database" is the user's folder only (its Installed
 # folder has every plugin FL's plugin scan found); FL's own folder has every native's .fst.
@@ -2423,9 +2424,10 @@ def find_preset(plugin, kind):
                 key=lambda p: (not presets[p].is_relative_to(user_dir), p[0] != "Installed", len(p), p))
     return parts, presets[parts]
 
-def browser(move=0, tab=None):
-    """Move FL's browser selection; [caption, type] of each item passed (or the current one)"""
-    return fl_request("browser", move=move, tab=tab)
+def browser(move=0, tab=None, collapse=False):
+    """Move FL's browser selection (collapse: close the folders passed going down); [caption,
+    type] of each item passed (or the current one)"""
+    return fl_request("browser", move=move, tab=tab, **({"collapse": True} if collapse else {}))
 
 def browser_names(parts):
     """Lower-case names of every folder and .fst below Plugin database/parts, as the browser shows them"""
@@ -2433,14 +2435,15 @@ def browser_names(parts):
             if item.is_dir() or item.suffix.lower() == ".fst"}
 
 def find_below(name, expected, check_current):
-    """Move down FL's browser to the next item called name. expected: the names that may
-    pass on the way (None: any), so walking out of the folder is caught."""
+    """Move down FL's browser to the next item called name, closing the folders passed (so the
+    walk stays at this level). expected: the names that may pass on the way (None: any), so
+    walking out of the folder is caught."""
     if check_current:
         caption = browser()["items"][0][0]
         if caption.lower() == name.lower():
             return
     for _ in range(40):
-        items = browser(move=25)["items"]
+        items = browser(move=25, collapse=True)["items"]
         last = len(items) - 1  # where the selection is: at the bottom FL stops, so the last item repeats
         while last and items[last] == items[last - 1]:
             last -= 1
@@ -2465,18 +2468,18 @@ def browser_keys(*vks):
 
 
 def browser_enter():
-    """Enter in FL's browser (loads the selected file), through the API; same checks as browser_keys"""
+    """Load the browser's selected file (ui.enter: FL acts on it only while it's the active app,
+    so FL must be in front) if the browser is FL's focused window"""
     require_fl_in_front()
     if browser()["focused"] != "Browser":
-        raise FLStudioError("FL Studio's browser didn't get keyboard focus, so nothing was loaded.")
+        raise FLStudioError("FL Studio's browser isn't its focused window, so nothing was loaded.")
     fl_request("ui", keys=["enter"])
 
 
 def walk_browser(path):
     """Select path (folders, then the file) in FL's browser, in the ALL tab, opening folders
-    with the Right key. Expects FL in front with the browser focused."""
-    browser_keys(VK_CONTROL, VK_UP)  # collapse all folders (this also clears the selection)
-    time.sleep(0.2)
+    through the API and closing the ones passed. Expects the browser to be FL's focused window
+    (FL needn't be in front)."""
     browser(tab="right")  # switching tabs selects the tab's first item
     for _ in range(8):
         if browser(tab="left")["tab"].upper() == "ALL":
@@ -2497,14 +2500,11 @@ def walk_browser(path):
             open_folder(browser_names(path[1:depth + 1]))
 
 def open_folder(names):
-    """Open the selected browser folder (API; then the Right key) and select its first item. names:
-    what may be in it. FL sometimes acts on the key late, so check that the next item is one of
-    them; Right is only pressed again while it isn't (on an open folder Right moves into it)."""
-    for attempt in range(3):
-        if attempt:
-            browser_keys(VK_RIGHT)
-        else:
-            fl_request("ui", node=1)
+    """Open the selected browser folder (ui node=1: opens, never closes) and select its first
+    item. names: what may be in it. FL may act late, so it's asked again until the next item
+    is one of them."""
+    for _ in range(3):
+        fl_request("ui", node=1)
         for _ in range(8):
             time.sleep(0.15)
             if browser(move=1)["items"][0][0].lower() in names:
@@ -2512,9 +2512,13 @@ def open_folder(names):
             browser(move=-1)
     raise FLStudioError("Couldn't open a folder in FL Studio's browser.")
 
-def close_active_effects():
-    """Close the focused mixer effect windows with Esc (FL in front): the browser loads into
-    the active effect's slot, replacing it, and into the next free slot when there's none"""
+def close_active_effects(first):
+    """Close the focused mixer effect windows with Esc (FL in front: ui.escape acts only then),
+    starting with first ([track, slot]: the effect active before FL's browser took focus, which
+    hides it from the API; None: none): the browser loads into the active effect's slot,
+    replacing it, and into the next free slot when there's none"""
+    if first is not None:
+        fl_request("active_effect", track=first[0], slot=first[1])
     for _ in range(MIXER_SLOTS):
         effect = fl_request("active_effect", focus=True)
         if effect["active"] is None:
@@ -2529,6 +2533,30 @@ def close_active_effects():
             press_keys(VK_ESCAPE)  # the API's didn't close it
             time.sleep(0.3)
     raise FLStudioError("Couldn't close the focused effect's window, so the new effect would replace it.")
+
+def front_on_demand(warnings, stack):
+    """A function that brings FL to the front on its first call (later calls do nothing) and
+    keeps it there until stack closes (fl_in_front: needs focus allowed and no full-screen app)"""
+    done = []
+
+    def front():
+        if not done:
+            stack.enter_context(fl_in_front(warnings))
+            done.append(True)
+    return front
+
+def reread_browser(front, error):
+    """Ctrl+R in FL's browser (no API): rereads its folders, for plugins added since FL read
+    them. FL comes to the front for it; error: why it's needed (the failed walk)."""
+    try:
+        front()
+    except FLStudioError as refusal:
+        raise FLStudioError(f"{error} Rereading FL's browser (for a plugin added since FL read it) "
+                            f"needs FL in front: {refusal}") from error
+    fl_request("select", focus="browser")
+    time.sleep(0.2)
+    browser_keys(VK_CONTROL, VK_R)
+    time.sleep(1.5)
 
 def assign_free_mixer_track(channel, warnings):
     """FL's Ctrl+L on one channel, through the API: routes it to the first free mixer track
@@ -2651,9 +2679,11 @@ def add_effect(plugin: str, track: str, slot: int | None = None):
     """
     Add an effect from FL's plugin database to a mixer track's next free slot, or replace the
     effect in slot (0-9). plugin: name or its start, e.g. "fruity filter". track: as
-    get_mixer_track. Returns the slot. FL comes to the front briefly, closes the focused
-    effect's window and leaves its browser at the plugin. Adding selects a channel on that
-    mixer track for a moment; with none there, one is routed there and back (3 undo steps).
+    get_mixer_track. Returns the slot. FL's browser is walked to the plugin with FL where it is
+    (folders passed are closed; it stays at the plugin); then FL comes to the front for about a
+    second to close the focused effect's window and load the plugin (longer if it must reread
+    the browser for a plugin added since FL read it). Adding selects a channel on that mixer
+    track for a moment; with none there, one is routed there and back (3 undo steps).
     """
     parts, _ = find_preset(plugin, "Effects")
     if not plugin_database_dirs()[0].joinpath(*parts).exists():
@@ -2666,23 +2696,32 @@ def add_effect(plugin: str, track: str, slot: int | None = None):
         raise ValueError(f"Mixer track {index} has no effect in slot {slot}; leave slot out to add one.")
     if slot is None and len(used) >= MIXER_SLOTS:
         raise ValueError(f"Mixer track {index} has no free effect slot.")
-    name = parts[-1][:-4]
+    name, path = parts[-1][:-4], ("Plugin database",) + parts
     warnings, problems = [], []
-    require("focus")  # before any change, so a refusal leaves FL as it was
+    # Loading (ui.enter) acts only while FL is the active app: refuse before any change
+    require("focus")
     previous = fl_request("select", mixer_track=index)
     channel = route_back = None
     try:
-        with fl_in_front(warnings):
-            close_active_effects()
+        # The walk needs no focus; FL comes to the front after it (or for Ctrl+R) and before
+        # the routing below, so a refusal leaves no undo steps
+        with contextlib.ExitStack() as stack:
+            front = front_on_demand(warnings, stack)
+            active = fl_request("active_effect")["active"]  # before the browser takes focus
             fl_request("select", focus="browser")
             time.sleep(0.2)
             try:
-                walk_browser(("Plugin database",) + parts)
-            except FLStudioError:
-                # FL's browser keeps its folder list: reread it (Ctrl+R) for files added since
-                browser_keys(VK_CONTROL, VK_R)
-                time.sleep(1.5)
-                walk_browser(("Plugin database",) + parts)
+                walk_browser(path)
+            except FLStudioError as error:
+                # FL's browser keeps its folder list: reread it for files added since
+                reread_browser(front, error)
+                walk_browser(path)
+            front()
+            close_active_effects(active)
+            fl_request("select", focus="browser")
+            time.sleep(0.2)
+            if browser()["items"][0][0].lower() != parts[-1].lower():
+                walk_browser(path)  # closing a window moved the browser's selection
             if slot is None:
                 # Routed only now, so a failed walk leaves no routing undo steps behind
                 channel, route_back = channel_on_track(index, previous["channel"], warnings)

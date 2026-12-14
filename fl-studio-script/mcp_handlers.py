@@ -329,8 +329,8 @@ def req_free_mixer_track():
 
 def req_active_effect(focus=False, track=None, slot=None):
     """The mixer effect whose window has focus ([track, slot], its name) or None, and the
-    focused FL window's caption; focus brings that effect's window to the front (to close it
-    with Esc: browser loads replace the active effect), or the given track and slot's"""
+    focused FL window's caption; focus focuses that effect's window (to close it with
+    ui.escape: browser loads replace the active effect), or the given track and slot's"""
     if track is not None:
         mixer.focusEditor(find_mixer_track(track), slot)
     active = mixer.getActiveEffectIndex()
@@ -364,17 +364,22 @@ def req_ui(keys=(), close_menu=False, tool=None, node=None, hint=None):
         ui.setHintMsg(hint)
     return bool(ui.isInPopupMenu())
 
-def req_browser(move=0, tab=None):
+BROWSER_FOLDER = -100  # browser node types up to this are folders (and collections)
+
+def req_browser(move=0, tab=None, collapse=False):
     """Move the browser's selection move items down (negative: up), after switching tab
-    ("left"/"right") if given. Returns the tab's name (with tab) and [caption, file type]
-    after each step, or of the current item. Folders can only be opened with keys, and
-    ui.selectBrowserMenuItem opens a menu that blocks this script until it closes, so the
-    server presses Right / Enter instead."""
+    ("left"/"right") if given; collapse: going down, close each folder before leaving it, so
+    the walk passes folders, not what's in them. Returns the tab's name (with tab) and
+    [caption, file type] after each step, or of the current item. Folders open with request
+    ui node=1, files load with ui keys=["enter"] (ui.selectBrowserMenuItem opens a menu that
+    blocks this script until it closes)."""
     result = {}
     if tab:
         result["tab"] = ui.navigateBrowserTabs(midi.FPT_Left if tab == "left" else midi.FPT_Right)
     items = []
     for _ in range(abs(move)):
+        if collapse and move > 0 and ui.getFocusedNodeFileType() <= BROWSER_FOLDER:
+            ui.toggleBrowserNode(0)
         ui.navigateBrowser(midi.FPT_Down if move > 0 else midi.FPT_Up, False)
         items.append([ui.getFocusedNodeCaption(), ui.getFocusedNodeFileType()])
     result["items"] = items or [[ui.getFocusedNodeCaption(), ui.getFocusedNodeFileType()]]
