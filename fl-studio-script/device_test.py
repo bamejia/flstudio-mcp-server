@@ -169,7 +169,7 @@ def OnMidiMsg(event, timestamp=0):
     if event.status >= midi.MIDI_NOTEON and event.status < midi.MIDI_NOTEON + 16 and event.data2 > 0:
         note_value = event.data1
 
-        # Toggle receiving mode with note 0
+        # Note 0 starts a transfer (later 0s are data)
         if note_value == 0 and not receiving_mode:
             receiving_mode = True
             print("Started receiving MIDI notes")
@@ -194,7 +194,7 @@ def OnMidiMsg(event, timestamp=0):
         midi_data.append(note_value)
 
         # Process completed notes (every 6 values)
-        if len(midi_data) >= 6 and len(midi_data) % 6 == 0:
+        if len(midi_data) % 6 == 0:
             # Process the last complete note
             i = len(midi_data) - 6
             note = midi_data[i]
@@ -211,24 +211,12 @@ def OnMidiMsg(event, timestamp=0):
             # Add to notes array
             midi_notes_array.append((note, velocity, length, position))
             print(f"Added note: note={note}, velocity={velocity}, length={length:.1f}, position={position:.1f}")
-            print(f"Current array size: {len(midi_notes_array)}")
 
             if len(midi_notes_array) >= note_count or note_value == 127:
                 print(f"Received all {len(midi_notes_array)} notes or termination signal")
                 receiving_mode = False
 
-                # Only process if we have actual notes
-                if midi_notes_array:
-                    # Print all collected notes
-                    print(f"Collected {len(midi_notes_array)} notes:")
-                    for i, (note, vel, length, pos) in enumerate(midi_notes_array):
-                        print(f"  Note {i+1}: note={note}, velocity={vel}, length={length:.1f}, position={pos:.1f}")
-
-                    print("\nFinal array:")
-                    print(midi_notes_array)
-
-                    # Process the notes using the record_notes_batch function
-                    record_notes_batch(midi_notes_array)
+                record_notes_batch(midi_notes_array)
 
                 event.handled = True
                 return
