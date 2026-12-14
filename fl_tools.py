@@ -948,7 +948,7 @@ class PlaylistMouse:
             self.form, self.grid, self.names_x = playlist_layout()
             view_log(f"start: track {self.track}, bar {self.bar}, the user's bar {view['vis_bar']}, grid {self.grid}, "
                      f"{self.ppb} ticks a bar")
-            self.clear = self.exits.enter_context(uncovered(self.form))
+            self.clear = self.exits.enter_context(uncovered(self.form, self.warnings))
             # Runs while covering windows are still hidden: it reads the ruler
             self.exits.callback(self.put_zoom_back)
             # A hint left from before (this track's name, say) would fool row(): clear it
@@ -1507,7 +1507,7 @@ class ArrangementMenu:
             form = playlist_layout()[0]
             self.caption = next(rect for _, cls, _, rect, visible in child_windows(form)
                                 if cls == "TNewCaption" and visible)
-            self.clear = self.exits.enter_context(uncovered(form))
+            self.clear = self.exits.enter_context(uncovered(form, self.warnings))
             self.exits.callback(self.close_popups)
         except BaseException:
             self.exits.close()
@@ -3088,7 +3088,7 @@ def instrument_track(channel: str | list[str], action: str = "", track: str | li
                 time.sleep(0.2)
                 rack, rows = channel_rack_rows()
                 scale = window_dpi(rack) / 96
-                with uncovered(rack) as clear:
+                with uncovered(rack, warnings) as clear:
                     def hint(x, y):
                         clear(x, y)
                         hover(x, y)
