@@ -926,9 +926,10 @@ class PlaylistMouse:
     """FL in front, the playlist scrolled to a bar and track, the target track renamed to
     ROW_TOKEN, covering FL windows hidden as needed; everything (zoom too) is put back on exit"""
 
-    def __init__(self, track, bar, pattern=None):
+    def __init__(self, track, bar, pattern=None, warnings=None):
+        """warnings: a list to add problems to (some only show up on exit)"""
         self.track, self.bar, self.pattern = track, bar, pattern
-        self.warnings = []
+        self.warnings = [] if warnings is None else warnings
         self.unread_steps = 0  # zoom steps sent since the ruler was last read (put_zoom_back)
 
     def __enter__(self):
@@ -1638,6 +1639,20 @@ def arrangement_names(state):
         names[i] = name
     return names
 
+def arrangement_index(name, state):
+    """The 1-based arrangement a number, exact name or name start picks"""
+    if name.strip().isdigit():
+        index = int(name)
+        if not 1 <= index <= state["count"]:
+            raise ValueError(f"There are {state['count']} arrangements.")
+        return index
+    names = arrangement_names(state)
+    found = [i + 1 for i, n in enumerate(names) if n == name] or \
+            [i + 1 for i, n in enumerate(names) if n.lower().startswith(name.lower())]
+    if len(found) != 1:
+        raise ValueError(f"{'Several' if found else 'No'} arrangements match {name!r}: {names}")
+    return found[0]
+
 def arrangement(action: str = "", name: str = ""):
     """
     Playlist arrangements (mouse: only while the user allows it). action: list(l, default),
@@ -1652,24 +1667,17 @@ def arrangement(action: str = "", name: str = ""):
         raise ValueError("action: list(l) add(a) clone(c) rename(r) delete(d) switch(s)")
     if act in ("add", "clone", "rename", "switch") and not name.strip():
         raise ValueError(f"{act} needs a name")
-    with ArrangementMenu() as menu:
-        if act in ("list", "switch"):
+    # Results come back after the with: putting windows back can add warnings
+    if act in ("list", "switch"):
+        with ArrangementMenu() as menu:
             state = menu.state()
             if act == "list":
-                return with_warnings({"names": arrangement_names(state), "current": state["index"]}, menu.warnings)
-            if name.strip().isdigit():
-                index = int(name)
-                if not 1 <= index <= state["count"]:
-                    raise ValueError(f"There are {state['count']} arrangements.")
+                result = {"names": arrangement_names(state), "current": state["index"]}
             else:
-                names = arrangement_names(state)
-                found = [i + 1 for i, n in enumerate(names) if n == name] or \
-                        [i + 1 for i, n in enumerate(names) if n.lower().startswith(name.lower())]
-                if len(found) != 1:
-                    raise ValueError(f"{'Several' if found else 'No'} arrangements match {name!r}: {names}")
-                index = found[0]
-            return with_warnings({"current": jog_to(index, state), "index": index, "count": state["count"]},
-                                 menu.warnings)
+                index = arrangement_index(name, state)
+                result = {"current": jog_to(index, state), "index": index, "count": state["count"]}
+        return with_warnings(result, menu.warnings)
+    with ArrangementMenu() as menu:
         count, _ = menu.open()
         if act == "delete":
             if count == 1:
@@ -2068,10 +2076,10 @@ def rack_filter_back(before, created=None):
             fl_request("rack_group", show=False)
     return warnings
 
-def insert_playlist_track(after, bar, undo_start):
+def insert_playlist_track(after, bar, undo_start, warnings=None):
     """Insert an empty playlist track after one (Insert one, in the next track's menu, adds a
     track above that one); returns the new track's number"""
-    with PlaylistMouse(after, bar) as view:
+    with PlaylistMouse(after, bar, warnings=warnings) as view:
         top, bottom = view.row()
         below = view.track + 1
         name = fl_request("set_playlist_track", track=below)["name"]
@@ -2181,10 +2189,11 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
     rack_before = fl_request("rack_group")
     selection = fl_request("song_state")["selection_beats"]
     tweaked = view = None
+    notes = []  # both playlist views' warnings
     undo_start = fl_request("save_undo", name=UNDO_MARKER)
     try:
-        target = insert_playlist_track(after, start_bar, undo_start) if after else to
-        with PlaylistMouse(target, start_bar) as view:
+        target = insert_playlist_track(after, start_bar, undo_start, notes) if after else to
+        with PlaylistMouse(target, start_bar, warnings=notes) as view:
             scale = window_dpi(view.form) / 96
             top, bottom = view.row()
             head_y = top + round(3 * scale)
@@ -2451,7 +2460,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
             except Exception as rack_error:
                 return f" Couldn't check the channel rack's filter: {rack_error}"
         # The view's warnings say what it couldn't put back (the playlist's zoom, say)
-        view_notes = "".join(" " + w for w in view.warnings) if view else ""
+        view_notes = "".join(" " + w for w in notes)
         try:
             steps = undo_through(UNDO_MARKER, undo_start)
         except FLStudioError as undo_error:
@@ -2871,9 +2880,9 @@ def linked(link):
     name: Ctrl+L names the insert after the channel; see linked_track)"""
     return link["mixer_track"] > 0 and link["mixer_name"] == link["name"] and bool(link["playlist_tracks"])
 
-def track_mode(track):
+def track_mode(track, warnings=None):
     """A playlist track's mode from FL's hint over its name: "instrument", "audio" or None (mouse)"""
-    with PlaylistMouse(track, 1) as view:
+    with PlaylistMouse(track, 1, warnings=warnings) as view:
         try:
             view.token_y()
         finally:
@@ -2883,7 +2892,7 @@ def track_mode(track):
 def clue_key(link):
     return link["index"], link["name"], link["mixer_track"], link["mixer_name"], tuple(link["playlist_tracks"])
 
-def linked_track(link, seen):
+def linked_track(link, seen, warnings=None):
     """The playlist track a channel is linked to (its instrument or audio track), or None: of the
     tracks its clues name (linked), the one FL's hint calls an instrument or audio track (mouse;
     seen: {clue_key: answer}, kept across calls)"""
@@ -2891,7 +2900,7 @@ def linked_track(link, seen):
         return None
     key = clue_key(link)
     if key not in seen:
-        seen[key] = next((t for t in link["playlist_tracks"] if track_mode(t)), None)
+        seen[key] = next((t for t in link["playlist_tracks"] if track_mode(t, warnings)), None)
     return seen[key]
 
 def history_added(start):
@@ -2925,16 +2934,16 @@ def route_to_free_mixer_track(index):
     fl_request("set_channel", channel=index, mixer_track=free)
     return free
 
-def link_on_track(before, track, links, seen):
+def link_on_track(before, track, links, seen, warnings=None):
     """Make a playlist track the channel's instrument track from its menu (mouse): Track mode >
     Instrument track > Use existing channel. Returns (playlist track, undo steps: 2 when the
     channel was first routed to a free mixer track). links: every channel's instrument_link
     reply; seen: linked_track's answers. On an error its own changes are undone."""
-    unlinked = [link["index"] for link in links if linked_track(link, seen) is None]
+    unlinked = [link["index"] for link in links if linked_track(link, seen, warnings) is None]
     start = fl_request("undo_state")
     routed = pressed = False
     try:
-        with PlaylistMouse(track, 1) as view:
+        with PlaylistMouse(track, 1, warnings=warnings) as view:
             try:
                 top, bottom = view.row()
                 if view.mode:
@@ -3061,7 +3070,7 @@ def instrument_track(channel: str | list[str], action: str = "", track: str | li
             for i, name in enumerate(names):
                 before = fl_request("instrument_link", channel=name)
                 target = fl_request("set_playlist_track", track=tracks[i])["track"] if tracks else None
-                on = linked_track(before, seen)
+                on = linked_track(before, seen, warnings)
                 if action == "assign" and on is not None:
                     if target is not None and target != on:
                         raise ValueError(f"{before['name']} is already an instrument track (playlist track "
@@ -3075,7 +3084,7 @@ def instrument_track(channel: str | list[str], action: str = "", track: str | li
                     raise ValueError(f"Several channels are named {before['name']!r} (FL's hint shows only names): "
                                      "rename one first.")
                 if target is not None:
-                    target, taken = link_on_track(before, target, fl_request("instrument_link"), seen)
+                    target, taken = link_on_track(before, target, fl_request("instrument_link"), seen, warnings)
                     done, steps = done + 1, steps + taken
                     restore_names(links)  # FL may have renamed the channel after its plugin
                     after = fl_request("instrument_link", channel=before["index"])
