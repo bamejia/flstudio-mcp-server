@@ -330,7 +330,8 @@ def req_free_mixer_track():
 def req_active_effect(focus=False, track=None, slot=None):
     """The mixer effect whose window has focus ([track, slot], its name) or None, and the
     focused FL window's caption; focus focuses that effect's window (to close it with
-    ui.escape: browser loads replace the active effect), or the given track and slot's"""
+    ui.escape: browser loads replace the active effect), or the given track and slot's. While
+    the browser has focus this says None, yet a load still replaces the effect active before."""
     if track is not None:
         mixer.focusEditor(find_mixer_track(track), slot)
     active = mixer.getActiveEffectIndex()
@@ -370,9 +371,9 @@ def req_browser(move=0, tab=None, collapse=False):
     """Move the browser's selection move items down (negative: up), after switching tab
     ("left"/"right") if given; collapse: going down, close each folder before leaving it, so
     the walk passes folders, not what's in them. Returns the tab's name (with tab) and
-    [caption, file type] after each step, or of the current item. Folders open with request
-    ui node=1, files load with ui keys=["enter"] (ui.selectBrowserMenuItem opens a menu that
-    blocks this script until it closes)."""
+    [caption, file type] after each step, or of the current item. Folders open and files load
+    through request ui (node=1, keys=["enter"]), not ui.selectBrowserMenuItem, whose menu
+    blocks this script until it closes."""
     result = {}
     if tab:
         result["tab"] = ui.navigateBrowserTabs(midi.FPT_Left if tab == "left" else midi.FPT_Right)
