@@ -255,6 +255,7 @@ kernel32 = ctypes.WinDLL("kernel32")
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
 user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindow.argtypes = [wintypes.HWND]
 user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
@@ -281,6 +282,7 @@ user32.GetParent.argtypes = [wintypes.HWND]
 user32.GetParent.restype = wintypes.HWND
 user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
 user32.GetAncestor.restype = wintypes.HWND
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user32.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
@@ -481,13 +483,20 @@ def open_in_fl(path):
 
 # --- Mouse (only while the user allows it) --------------------------------------
 # FL's forms are real child windows, so their rectangles anchor click positions, and
-# WindowFromPoint tells what a click would hit. FL keeps floating forms (piano roll,
-# plugin windows) above docked ones whatever the stacking order says, so forms in the
-# way are hidden for the moment and shown again afterwards.
+# WindowFromPoint tells what a click would hit. Detached forms (mixer, piano roll, plugin
+# windows) always stay above FL's main window, and docked ones (playlist, plugin windows)
+# share one workspace panel, so forms in the way are hidden for the moment and shown
+# again afterwards.
 MOUSEEVENTF_MOVE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP = 0x0001, 0x0002, 0x0004
 MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP = 0x0008, 0x0010
-GA_ROOT = 2
+GA_PARENT, GA_ROOT = 1, 2
 SW_HIDE, SW_SHOWNA = 0, 8
+WM_CLOSE = 0x0010
+GWL_STYLE, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_APPWINDOW = -16, 0x00C00000, 0x80, 0x40000
+user32.GetDesktopWindow.restype = wintypes.HWND
+# How long to watch for a window a plugin opens when its form is shown again
+# (VOCALOID6 opened its editor 0.2-0.3 s after)
+POPUP_WAIT = 1.0
 # RedrawWindow: invalidate, erase, frame, children, paint now
 RDW_REPAINT = 0x1 | 0x4 | 0x400 | 0x80 | 0x100
 
@@ -510,34 +519,79 @@ def child_windows(parent):
     user32.EnumChildWindows(parent, WNDENUMPROC(collect), 0)
     return found
 
-def form_under(x, y, main):
-    """The FL form a click at (x, y) would hit: the child of main holding the window there,
-    a detached FL window, or None for another app's window"""
+def parent_window(hwnd):
+    """hwnd's parent, or None for a top-level window (GetParent would give its owner)"""
+    parent = user32.GetAncestor(hwnd, GA_PARENT)
+    return None if not parent or parent == user32.GetDesktopWindow() else parent
+
+def window_line(hwnd, last):
+    """hwnd and its parents, up to last (or the top)"""
+    line = [hwnd]
+    while line[-1] != last and len(line) < 64:
+        parent = parent_window(line[-1])
+        if not parent or parent in line:
+            break
+        line.append(parent)
+    return line
+
+def form_under(x, y, main, target):
+    """What a click at (x, y) would hit: target if the click lands in it; else the FL form
+    covering it there (a form docked beside it, as plugin windows are beside the playlist, or
+    a detached FL window); main if FL's main window itself is there; None for another app"""
     hwnd = user32.WindowFromPoint(wintypes.POINT(x, y))
-    root = user32.GetAncestor(hwnd, GA_ROOT) if hwnd else None
+    if not hwnd:
+        return None
+    line = window_line(hwnd, main)
+    if target in line:
+        return target
+    root = user32.GetAncestor(hwnd, GA_ROOT)
     if root != main:
         return root if root in {h for h, _ in fl_windows()} else None
-    while user32.GetParent(hwnd) and user32.GetParent(hwnd) != main:
-        hwnd = user32.GetParent(hwnd)
-    return hwnd
+    # The window in hwnd's line that sits beside target or one of its parents
+    target_line = set(window_line(target, main))
+    return next((h for h in line if h not in target_line and parent_window(h) in target_line), main)
+
+def holds_plugin(form):
+    return class_name(form) == "TPluginForm" or any(cls == "TPluginForm" for _, cls, *_ in child_windows(form))
+
+def close_popups(known, wait=POPUP_WAIT):
+    """Watch wait seconds for FL windows not in known (FL's own forms aside) and close each
+    as its X button would: hiding one instead leaves its plugin thinking it's open, so the
+    plugin doesn't open it again. Returns [(title, closed)]."""
+    posted = {}
+    end = time.time() + wait
+    while time.time() < end:
+        for hwnd, title in fl_windows():
+            if hwnd not in known and hwnd not in posted and app_window(hwnd) and not class_name(hwnd).startswith("T"):
+                user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+                posted[hwnd] = title
+        time.sleep(0.02)
+    if posted:
+        time.sleep(0.1)
+    return [(title, not (user32.IsWindow(hwnd) and user32.IsWindowVisible(hwnd))) for hwnd, title in posted.items()]
+
+def app_window(hwnd):
+    """A window with a title bar or a taskbar button, not a tooltip, menu or shadow"""
+    style, ex = user32.GetWindowLongW(hwnd, GWL_STYLE), user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+    return bool(((style & WS_CAPTION) == WS_CAPTION or ex & WS_EX_APPWINDOW) and not ex & WS_EX_TOOLWINDOW)
 
 @contextlib.contextmanager
-def uncovered(target_form):
+def uncovered(target_form, warnings=None):
     """Yields clear(x, y): hides the FL forms covering target_form at (x, y). They're shown
-    again on exit."""
+    again on exit; a window a plugin opens then (VOCALOID6 opens its editor) is closed and
+    noted in warnings."""
     main = fl_main_window()[0]
-    top = target_form
-    while user32.GetParent(top) and user32.GetParent(top) != main:
-        top = user32.GetParent(top)
-    hidden = []
+    hidden, open_before = [], {hwnd for hwnd, _ in fl_windows()}
 
     def clear(x, y):
         for _ in range(10):
-            form = form_under(int(x), int(y), main)
-            if form == top:
+            form = form_under(int(x), int(y), main, target_form)
+            if form == target_form:
                 return
             if form is None:
                 raise FLStudioError(f"Another app's window covers FL Studio at ({x:.0f}, {y:.0f}).")
+            if form == main:
+                break
             user32.ShowWindow(form, SW_HIDE)
             hidden.append(form)
             time.sleep(0.05)
@@ -545,11 +599,18 @@ def uncovered(target_form):
     try:
         yield clear
     finally:
+        known = open_before | {hwnd for hwnd, _ in fl_windows()} | set(hidden)
         for form in reversed(hidden):
             user32.ShowWindow(form, SW_SHOWNA)
             # FL doesn't repaint a form shown behind its back: it would keep a stale picture
             # (seen: the channel rack showing the playlist) until something redraws it
             user32.RedrawWindow(form, None, None, RDW_REPAINT)
+        if any(holds_plugin(form) for form in hidden):
+            for title, closed in close_popups(known):
+                if warnings is not None:
+                    warnings.append(f"Closed {title!r}, which a plugin opened when its window was shown again"
+                                    if closed else f"{title!r} opened when a plugin window was shown again "
+                                    "and didn't close")
 
 @contextlib.contextmanager
 def cursor_kept():
