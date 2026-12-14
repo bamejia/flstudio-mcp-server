@@ -194,8 +194,10 @@ CHANNEL_FIELD_GROUPS = {
     "mixer": ("volume", "volume_db", "pan", "pitch_cents", "muted", "solo"),
     "steps": ("steps",),
     "notes": ("notes",),  # opt-in: reading notes brings FL Studio to the front
+    "color": ("color",),  # opt-in: the channel's color
 }
 CHANNEL_FIELDS = tuple(f for group in CHANNEL_FIELD_GROUPS.values() for f in group)
+PATTERN_ONLY = ("instruments", "pattern_color")  # pattern tools take one of these alone
 
 # Short aliases accepted for field names, to keep calls short (the full names work too)
 FIELD_ALIASES = {
@@ -205,7 +207,7 @@ FIELD_ALIASES = {
     "v": "volume", "vol": "volume", "db": "volume_db", "p": "pan", "pc": "pitch_cents", "pitch": "pitch_cents",
     "mu": "muted", "mute": "muted", "so": "solo",
     "sep": "stereo_separation", "a": "armed", "arm": "armed", "fxon": "effects_enabled", "fx": "effects",
-    "sends": "sends_to", "ch": "channels",
+    "sends": "sends_to", "ch": "channels", "c": "color", "col": "color", "pcol": "pattern_color",
 }
 
 def unalias(fields):
@@ -226,8 +228,9 @@ def expand_fields(fields, default_groups):
     expanded = []
     for f in unalias(fields or default_groups):
         expanded.extend(CHANNEL_FIELD_GROUPS.get(f, (f,)))
-    if "instruments" in expanded:
-        raise ValueError('"instruments" (i) works alone, with get_pattern or get_all_patterns')
+    if any(f in PATTERN_ONLY for f in expanded):
+        raise ValueError("instruments (i) and pattern_color (pcol) each work alone, with get_pattern or "
+                         "get_all_patterns")
     unknown = [f for f in expanded if f not in CHANNEL_FIELDS]
     if unknown:
         raise ValueError(f"Unknown fields {unknown}. Choose from {field_choices(CHANNEL_FIELDS)} "
@@ -235,10 +238,11 @@ def expand_fields(fields, default_groups):
     return list(dict.fromkeys(expanded))
 
 def pattern_fields(fields, default_groups):
-    """expand_fields for pattern tools, which also take "instruments" on its own:
-    just the names of the channels used in the pattern"""
-    if fields and unalias(fields) == ["instruments"]:
-        return ["instruments"]
+    """expand_fields for pattern tools, which also take "instruments" (the names of the channels
+    used in the pattern) or "pattern_color" on its own"""
+    alone = unalias(fields or ())
+    if len(alone) == 1 and alone[0] in PATTERN_ONLY:
+        return alone
     return expand_fields(fields, default_groups)
 
 def fl_groups(fields):
@@ -345,11 +349,15 @@ def with_warnings(result, warnings):
 def shape_patterns(data, fields, single_channel):
     """Shape FL's get_pattern / get_all_patterns data: {pattern: {channel: picked fields}}
     (or just the picked fields for a single channel), reading notes if asked for;
-    for ["instruments"], {pattern: [names of the channels used in it]}"""
+    for ["instruments"], {pattern: [names of the channels used in it]}; for ["pattern_color"],
+    {pattern: "#RRGGBB"}"""
     warnings = []
     content_only = set(fields) <= {"steps", "notes"}
     shaped = {}
     for pattern, pattern_label in zip(data, labels(data, "name", "pattern")):
+        if fields == ["pattern_color"]:
+            shaped[pattern_label] = hex_color(pattern["color"])
+            continue
         channel_labels = labels(pattern["channels"], "name", "index")
         if fields == ["instruments"]:
             # The step grid marks every note start, so a channel with notes has steps too
@@ -359,6 +367,8 @@ def shape_patterns(data, fields, single_channel):
         channels = {}
         for ch, channel_label in zip(pattern["channels"], channel_labels):
             ch["steps"] = ch.pop("steps_on", None)
+            if "color" in ch:
+                ch["color"] = hex_color(ch["color"])
             if "notes" in fields:
                 # The step grid marks every note start, so channels without steps have no notes
                 read = read_notes(ch["index"], pattern["pattern"]) if ch["steps"] else {"notes": [], "warnings": []}
@@ -385,22 +395,25 @@ def get_channel(channel: str, fields: list[str] | None = None):
     A channel's settings (same in every pattern).
     channel: name or its start (case-insensitive), or channel rack index (0 = first).
     fields: type(t) plugin(pl) mixer_track(mt) volume(v) volume_db(db) pan(p: -1..1)
-      pitch_cents(pc) muted(mu) solo(so); groups info(inf: type, plugin, mixer_track),
-      mixer(m: volume..solo). Default: info, mixer.
+      pitch_cents(pc) muted(mu) solo(so) color(c: "#RRGGBB"); groups info(inf: type, plugin,
+      mixer_track), mixer(m: volume..solo). Default: info, mixer.
     One field returns its bare value (["mt"] -> 0); several a dict.
     """
     fields = expand_fields(fields, ("info", "mixer"))
     if any(f in ("steps", "notes") for f in fields):
         raise ValueError("Steps and notes belong to a pattern: use get_pattern or get_notes")
-    return pick(fl_request("get_channel", channel=channel, fields=fl_groups(fields)), fields)
+    data = fl_request("get_channel", channel=channel, fields=fl_groups(fields))
+    if "color" in data:
+        data["color"] = hex_color(data["color"])
+    return pick(data, fields)
 
 def get_pattern(pattern: str, channel: str = "", fields: list[str] | None = None):
     """
     Per-channel data of a pattern: {channel: value}.
     pattern: number, or name or its start. channel: only this one (as get_channel); empty = all.
     fields: get_channel's, plus steps(s: on-steps as 16ths from 0) and notes(n: as get_notes;
-      slow, FL comes to the front); or instruments(i) alone: names of the channels used.
-      Default: info, mixer, steps.
+      slow, FL comes to the front); or alone: instruments(i): names of the channels used, or
+      pattern_color(pcol): the pattern's "#RRGGBB". Default: info, mixer, steps.
     One field gives bare values; with channel, just its value. Only steps/notes skips empty
     channels. Patterns sharing a name are keyed by pattern.
     """
@@ -412,8 +425,9 @@ def get_pattern(pattern: str, channel: str = "", fields: list[str] | None = None
 def get_all_patterns(fields: list[str] | None = None):
     """
     Every non-empty pattern's data: {pattern: {channel: value}}.
-    fields: as get_pattern. Default ["s"] (steps); ["i"] gives {pattern: [channel names]};
-    notes(n) reads every piano roll (slow). For channel settings use get_channel.
+    fields: as get_pattern. Default ["s"] (steps); ["i"] gives {pattern: [channel names]},
+    ["pcol"] {pattern: "#RRGGBB"}; notes(n) reads every piano roll (slow). For channel
+    settings use get_channel.
     """
     fields = pattern_fields(fields, ("steps",))
     data = fl_request("get_all_patterns", timeout=60.0, fields=fl_groups(fields))
@@ -756,6 +770,10 @@ def color_value(color):
         raise ValueError(f'color must be like "#FF8800", not {color!r}')
     return int(text, 16)
 
+def hex_color(value):
+    """FL's color int (0xRRGGBB) as "#RRGGBB" """
+    return f"#{value:06X}"
+
 def set_values(cmd, given, renamed=None, **ids):
     """Send a set_* request with the given values (None = unchanged; color as "#RRGGBB") and
     return just those values as FL now has them (renamed: request key -> result key)"""
@@ -763,7 +781,7 @@ def set_values(cmd, given, renamed=None, **ids):
     if not given:
         raise ValueError("Nothing to change")
     data = fl_request(cmd, **ids, **{k: color_value(v) if k == "color" else v for k, v in given.items()})
-    data["color"] = f"#{data['color']:06X}"
+    data["color"] = hex_color(data["color"])
     if isinstance(data.get("sends_to"), list):
         data["sends_to"] = {s["name"]: s["level"] for s in data["sends_to"]}
     return pick(data, [(renamed or {}).get(k, k) for k in given])

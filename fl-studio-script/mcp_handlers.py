@@ -130,6 +130,8 @@ def channel_data(c, fields, step_count):
         data["solo"] = bool(channels.isChannelSolo(c, True))
     if "steps" in fields:
         data["steps_on"] = [s for s in range(step_count) if channels.getGridBit(c, s, True)]
+    if "color" in fields:
+        data["color"] = rgb(channels.getChannelColor(c, True))
     return data
 
 STEPS_PER_BEAT = 4  # FL's default 16th-note steps
@@ -149,14 +151,15 @@ def read_pattern(p, channel_indexes, fields):
     if "steps" in fields and p != original:
         patterns.jumpToPattern(p)
     try:
-        chans = [channel_data(c, fields, step_count) for c in channel_indexes]
+        # No fields (the pattern's color alone): no channels either
+        chans = [channel_data(c, fields, step_count) for c in channel_indexes] if fields else []
     finally:
         if patterns.patternNumber() != original:
             patterns.jumpToPattern(original)
     if set(fields) == {"steps"} and len(chans) > 1:
         chans = [ch for ch in chans if ch["steps_on"]]  # only steps asked for: skip channels without any
-    return {"pattern": p, "name": patterns.getPatternName(p),
-            "length_beats": pattern_beats(p), "channels": chans}
+    return {"pattern": p, "name": patterns.getPatternName(p), "length_beats": pattern_beats(p),
+            "color": rgb(patterns.getPatternColor(p)), "channels": chans}
 
 def req_get_pattern_names():
     return [{"pattern": p, "name": patterns.getPatternName(p), "length_beats": pattern_beats(p)}
