@@ -557,7 +557,7 @@ def holds_plugin(form):
 def close_popups(known, wait=POPUP_WAIT):
     """Watch wait seconds for FL windows not in known (FL's own forms aside) and close each
     as its X button would: hiding one instead leaves its plugin thinking it's open, so the
-    plugin doesn't open it again. Returns {title: closed}."""
+    plugin doesn't open it again. Returns [(title, closed)]."""
     posted = {}
     end = time.time() + wait
     while time.time() < end:
