@@ -103,10 +103,10 @@ def open_output_port():
 # get_plugin_params (310 chunks) timed out, 1 in 5 after 5 ms, none after 15 ms (2026-12-15). So a
 # message waits until FL has had ECHO_WAIT per chunk of the last message it sent.
 ECHO_WAIT = 0.0003  # s per chunk (310 chunks -> 93 ms, 6x the gap that sufficed)
-_quiet_at = 0.0  # time.monotonic() at which FL has taken in its last message's echo
+_quiet_at = 0.0  # time.perf_counter() at which FL has taken in its last message's echo
 
 def wait_for_echo():
-    wait = _quiet_at - time.monotonic()
+    wait = _quiet_at - time.perf_counter()
     if wait > 0:
         time.sleep(wait)
 
@@ -149,7 +149,7 @@ def handle_sysex(data):
         return
     del _partial_sysex[key]
     if msg_type != SYSEX_REQUEST:  # FL's message, not a request's echo
-        _quiet_at = time.monotonic() + ECHO_WAIT * count
+        _quiet_at = time.perf_counter() + ECHO_WAIT * count
     payload = json.loads(b''.join(chunks[i] for i in range(count)).decode('ascii'))
     if msg_type == SYSEX_LOG:
         fl_log.append((time.time(), str(payload)))
