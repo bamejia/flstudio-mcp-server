@@ -5,6 +5,7 @@ trigger.py and re-registered when the reload_server tool reloads this module.
 import collections
 import contextlib
 import difflib
+import functools
 import inspect
 import json
 import math
@@ -3263,3 +3264,18 @@ TOOLS = [
 # A tool's description is its docstring, sent whenever the tools load: drop the indentation
 for _tool in TOOLS:
     _tool.__doc__ = inspect.cleandoc(_tool.__doc__ or "")
+
+def one_block(tool):
+    """The tool as the MCP server runs it: a result that isn't text is sent as one line of JSON.
+    FastMCP would send a list as one text block per item (Claude shows them run together, so
+    channel names merged) and a dict as indented JSON (more tokens)."""
+    @functools.wraps(tool)
+    def run(*args, **kwargs):
+        result = tool(*args, **kwargs)
+        if result is None or isinstance(result, str):
+            return result
+        return json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=str)
+    return run
+
+# The module's functions stay as they are (tests and other tools call them)
+TOOLS = [one_block(_tool) for _tool in TOOLS]
