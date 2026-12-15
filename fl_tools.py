@@ -3353,20 +3353,35 @@ def input_row(listed, s, sources, names, given, new_route):
                      f"sending into its track: {', '.join(names[t] for t in sources)}): give input (1 = the "
                      "first it lists).")
 
-def limiter_window(d, slot, caption, opened, exits, warnings):
-    """The Limiter's window, opened (and focused) through the API; closed again on exit if there are
-    more windows with its caption than when the call started (opened: their count then)"""
-    forms = lambda: [hwnd for hwnd, title in fl_forms("TPluginForm") if title == caption]
-    before = forms()
-    active = fl_request("active_effect", track=d, slot=slot)["active"]
-    after = wait_for(forms, lambda found: len(found) >= max(1, len(before)), 2.0)
-    if len(after) > opened:
+def caption_forms(caption):
+    """FL's open plugin windows with this caption"""
+    return [hwnd for hwnd, title in fl_forms("TPluginForm") if title == caption]
+
+def limiter_window(d, slot, caption, windows_at_start, exits, warnings):
+    """The Limiter's window, opened (and focused) through the API; closed again on exit if the call
+    opened it. windows_at_start: the windows with its caption when the call started (before
+    add_effect). Another plugin's window can have that caption (an effect of the same name on a
+    mixer track of the same name, or an instrument's), so the Limiter's is the one that appears:
+    add_effect's, or the one the API opens after closing the Limiter's own if a window with its
+    caption is open."""
+    before = caption_forms(caption)
+    fresh = [hwnd for hwnd in before if hwnd not in windows_at_start]
+    if len(fresh) == 1:
+        form, after = fresh[0], before
+        active = fl_request("active_effect", track=d, slot=slot)["active"]
+    else:
+        if before and not close_effect_window(d, slot, caption, "its window couldn't be told from another "
+                                                                "window with its name"):
+            raise FLStudioError("Couldn't close the Limiter's window to tell it from another window with its name.")
+        before = caption_forms(caption)
+        active = fl_request("active_effect", track=d, slot=slot)["active"]
+        after = wait_for(lambda: caption_forms(caption), lambda found: len(found) > len(before), 2.0)
+        new = [hwnd for hwnd in after if hwnd not in before]
+        form = new[0] if len(new) == 1 else None
+    if len(after) > len(windows_at_start):
         exits.callback(close_limiter, d, slot, caption, warnings)
-    new = [hwnd for hwnd in after if hwnd not in before]
-    form = new[0] if len(new) == 1 else after[0] if len(after) == 1 else None
     if active != [d, slot] or form is None:
-        raise FLStudioError(f"Couldn't open the window of the Limiter in mixer track {d}'s slot {slot}"
-                            + (" (another window has its name)." if len(after) > 1 else "."))
+        raise FLStudioError(f"Couldn't open the window of the Limiter in mixer track {d}'s slot {slot}.")
     time.sleep(0.2)  # drawn
     return form
 
@@ -3522,12 +3537,8 @@ def sidechain(src: str, dst: str, slot: int | None = None, thr: str | None = Non
     if slot is None:
         slot = next((k for k in sorted(effects) if effects[k]["plugin"] == LIMITER), None)
     added = slot is None
-    name = LIMITER if added else effects[slot].get("name", LIMITER)
     caption = fl_request("effect_caption", track=d, **({"name": LIMITER} if added else {"slot": slot}))
-    opened = plugin_window_titles().count(caption)  # (before add_effect, which opens the window)
-    if opened and any(k != slot and e.get("name", e["plugin"]) == name for k, e in effects.items()):
-        raise ValueError(f"Mixer track {d} has more than one effect named {name} and one's window is open: close "
-                         "it and try again.")
+    windows_at_start = caption_forms(caption)  # (before add_effect, which opens the window)
     given = {"Comp threshold": thr, "Comp ratio": ratio, "Comp attack time": att, "Comp release time": rel,
              "Comp knee": knee}
     names = {s: source["name"], d: target["name"]}
@@ -3558,7 +3569,7 @@ def sidechain(src: str, dst: str, slot: int | None = None, thr: str | None = Non
             into = fl_request("sends_into", track=d)
             names.update(dict(into))
             sources = [t for t, _ in into]
-            form = limiter_window(d, slot, caption, opened, exits, warnings)
+            form = limiter_window(d, slot, caption, windows_at_start, exits, warnings)
             with uncovered(form, warnings) as clear:
                 x, y = sidechain_selector(form, clear)
                 row_for = lambda listed: input_row(listed, s, sources, names, input, new_route)
