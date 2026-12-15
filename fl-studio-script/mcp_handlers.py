@@ -549,9 +549,11 @@ def find_param(param, plugin):
         return matches[0]  # with duplicate names, the first
     raise no_match("parameter", param, [n for n in names if n], matches)
 
-def param_state(p, plugin):
+def param_state(p, plugin, exact=False):
+    """exact: the value unrounded (to put a parameter back as it was)"""
+    value = plugins.getParamValue(p, *plugin)
     return {"index": p, "name": plugins.getParamName(p, *plugin),
-            "value": finite(plugins.getParamValue(p, *plugin), 4),
+            "value": value if exact else finite(value, 4),
             "display": plugins.getParamValueString(p, *plugin).strip() or None}
 
 def req_set_param(param, value, channel=None, track=None, slot=None):
@@ -561,15 +563,16 @@ def req_set_param(param, value, channel=None, track=None, slot=None):
     plugins.setParamValue(float(value), p, plugin[0], plugin[1], midi.PIM_None, plugin[2])
     return param_state(p, plugin)
 
-def req_param_state(param, channel=None, track=None, slot=None):
-    """A plugin parameter's value and text (some plugins, like Vital, update the text only
-    after the request that set it)"""
+def req_param_state(param, channel=None, track=None, slot=None, exact=False):
+    """A plugin parameter's value (exact: unrounded) and text (some plugins, like Vital, update
+    the text only a moment after the request that set it)"""
     plugin = plugin_target(channel, track, slot)
-    return param_state(find_param(param, plugin), plugin)
+    return param_state(find_param(param, plugin), plugin, exact)
 
 def req_probe_param(param, values, channel=None, track=None, slot=None):
     """A parameter's display text at each 0-1 value (to find the value for a text like "-6 dB");
-    the parameter is put back afterwards"""
+    the parameter is put back afterwards. Plugins that update their text late (Vital) show
+    the old text at every value: the server then sets one value per request (set_param)."""
     plugin = plugin_target(channel, track, slot)
     p = find_param(param, plugin)
     original = plugins.getParamValue(p, *plugin)
