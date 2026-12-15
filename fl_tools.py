@@ -2355,9 +2355,12 @@ def rack_filter_back(before, created=None):
             fl_request("rack_group", show=False)
     return warnings
 
-def insert_playlist_track(after, bar, undo_start, warnings=None):
+INSERT_TRACK_UNDO = "Undone: Playlist insert track"  # FL's hint after undoing a track insert
+
+def insert_playlist_track(after, bar, warnings=None):
     """Insert an empty playlist track after one (Insert one, in the next track's menu, adds a
     track above that one); returns the new track's number"""
+    before = fl_request("undo_state")
     with PlaylistMouse(after, bar, warnings=warnings) as view:
         top, bottom = view.row()
         below = view.track + 1
@@ -2373,12 +2376,15 @@ def insert_playlist_track(after, bar, undo_start, warnings=None):
         menu_keys(["up"] * 4)  # Move down, ..., Insert one
         press_keys(VK_RETURN)
         wait_for(popups, lambda p: not p, 1.5)
-    # The insert is the one undo entry after the marker
-    steps = steps_since(undo_start)
-    if steps is None:
-        steps = undo_through(UNDO_MARKER, undo_start, 4)
-        move_history(steps, undo=False)
-    if steps != 2:
+    # The insert adds one undo entry; a full history can't count it, so FL's hint names the newest
+    added = history_added(before)
+    if added is None:
+        with mouse_parked():  # FL rewrites its hint under the mouse (over the mixer, say)
+            move_history(1, undo=True)
+            hint = fl_request("hint")["hint"]
+            move_history(1, undo=False)
+        added = 1 if hint.lower() == INSERT_TRACK_UNDO.lower() else 0
+    if added != 1:
         raise FLStudioError("FL didn't insert a playlist track.")
     return below
 
@@ -2475,12 +2481,12 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
     notes = []  # both playlist views' warnings
     undo_start = fl_request("save_undo", name=UNDO_MARKER)
     try:
-        target = insert_playlist_track(after, start_bar, undo_start, notes) if after else to
-        # Display texts -> 0-1 values (after the insert, which counts on being the marker's next entry)
+        # Display texts -> 0-1 values first: a refused one stops the tool before the playlist changes
         found = find_values([c[1] for c in clip if isinstance(c[1], str)], param, args)
         for c in clip:
             if isinstance(c[1], str):
                 c[1] = found[c[1]]
+        target = insert_playlist_track(after, start_bar, notes) if after else to
         with PlaylistMouse(target, start_bar, warnings=notes) as view:
             scale = window_dpi(view.form) / 96
             top, bottom = view.row()
@@ -2755,8 +2761,8 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
             steps = undo_through(UNDO_MARKER, undo_start)
         except FLStudioError as undo_error:
             raise FLStudioError(f"{error} Then couldn't undo its steps: {undo_error}{rack_note()}{view_notes}") from error
-        if tweaked:
-            fl_request("tweak", param=param, value=tweaked["before"], **args)
+        if tweaked:  # the undo usually puts it back: then nothing is set (no entry, the redo list kept)
+            fl_request("tweak", param=param, value=tweaked["before"], restore=True, **args)
         note = rack_note() + view_notes
         if steps > 1 or note:
             undid = f" Undid its {steps - 1} step(s){'.' if view_notes else '; FL is as before.'}" if steps > 1 else ""

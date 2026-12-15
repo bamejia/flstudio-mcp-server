@@ -896,11 +896,12 @@ def req_time_selection(start=None, end=None):
         arrangement.selectionSet(round(start * ppq), round(end * ppq))
     return [arrangement.selectionStart() / ppq, arrangement.selectionEnd() / ppq]
 
-def req_tweak(param, value, channel=None, track=None, slot=None):
+def req_tweak(param, value, channel=None, track=None, slot=None, restore=False):
     """Set a control through the API, which makes it FL's last tweaked one (Tools > Last
     tweaked): a plugin parameter, a mixer effect's "mix" level, or (track without slot) a mixer
-    track's volume, pan or sep; value 0-1 (pan/sep: 0.5 = center). Returns the value it had,
-    the value it has (a stepped parameter rounds) and the parameter's name (plugins only)."""
+    track's volume, pan or sep; value 0-1 (pan/sep: 0.5 = center). restore: only put the value
+    back: set once, and not at all if it's already there (no undo entry). Returns the value it
+    had, the value it has (a stepped parameter rounds) and the parameter's name (plugins only)."""
     name = None
     if track is not None and slot is None:
         t = find_mixer_track(track)
@@ -924,9 +925,13 @@ def req_tweak(param, value, channel=None, track=None, slot=None):
         put = lambda v: plugins.setParamValue(v, p, plugin[0], plugin[1], midi.PIM_None, plugin[2])
     before = get()
     value = min(max(float(value), 0.0), 1.0)
-    # A set that changes nothing may not count as a tweak: move it a little first
-    put(value + 0.01 if value < 0.5 else value - 0.01)
-    put(value)
+    if restore:
+        if abs(before - value) > 1e-6:  # value: a reply's, rounded to 6 places
+            put(value)
+    else:
+        # A set that changes nothing may not count as a tweak: move it a little first
+        put(value + 0.01 if value < 0.5 else value - 0.01)
+        put(value)
     return {"before": finite(before, 6), "after": finite(get(), 6), "name": name}
 
 # --- Playlist (mouse) -----------------------------------------------------------
