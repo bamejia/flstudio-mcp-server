@@ -686,6 +686,7 @@ class LateProbe:
         self.lags = []  # how long each text change took
         self.known = {}  # value -> its text
         self.late = False  # its texts come only after the request (one request showed one text)
+        self.changed = False  # whether the last text_at saw the text change
 
     def __enter__(self):
         return self
@@ -708,14 +709,16 @@ class LateProbe:
             self.original, self.original_text = state["value"], state["display"] or ""
         return state["value"], state["display"] or ""
 
-    def text_at(self, value):
+    def text_at(self, value, wait=None):
+        """value's text; self.changed: whether the text shown changed to it. wait: how long a text that
+        doesn't change is waited for (default: long until a lag is known)"""
         if self.original is None:
             self.state()
         old = self.shown()
         fl_request("set_param", param=self.param, value=value, **self.args)
         start = time.time()
-        # How long a text that doesn't change is waited for: long until a lag is known
-        wait = min(LATE_TEXT_WAIT, max(LATE_TEXT_MIN, 4 * max(self.lags))) if self.lags else LATE_TEXT_WAIT
+        if wait is None:
+            wait = min(LATE_TEXT_WAIT, max(LATE_TEXT_MIN, 4 * max(self.lags))) if self.lags else LATE_TEXT_WAIT
         text = self.shown()
         while text == old and time.time() - start < wait:
             time.sleep(0.02)
@@ -730,20 +733,22 @@ class LateProbe:
                 later = self.shown()
                 if later != text:
                     text, until = later, time.time() + hold
+        self.changed = text != old
         self.known[value] = text
         return text
 
     def away(self, value, ok):
         """Set a value other than value whose own text shows and isn't ok(text) (a known one, else an
         end), so no text left over from an earlier value can pass the check of value; that value,
-        or None if the few tried all showed an ok text"""
+        or None if the few tried all showed an ok text. Only a text seen to change counts: one that
+        didn't may still be on its way (a lag longer than the wait), so it gets the full wait."""
         now, now_text = self.state()
         known = {0.0: None, 1.0: None, self.original: self.original_text, **self.known}  # None: not read yet
         tries = [v for v, t in known.items() if v not in (value, now) and not (t and ok(t))]
         # Known texts that differ from the one shown first: a text that doesn't change takes a wait
         tries.sort(key=lambda v: 1 if known[v] is None else 2 if known[v] == now_text else 0)
         for other in tries[:3]:
-            if not ok(self.text_at(other)):
+            if not ok(self.text_at(other, LATE_TEXT_WAIT)) and self.changed:
                 return other
         return None
 
