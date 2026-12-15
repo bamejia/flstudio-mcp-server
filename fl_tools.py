@@ -1193,6 +1193,20 @@ def menu_highlight(rect, scale):
     runs = [r for r in runs if len(r) >= 6 * scale]
     return (top + runs[0][0], top + runs[0][-1]) if len(runs) == 1 else None
 
+def hint_at(x, y, clear=None):
+    """FL's hint with the mouse at (x, y), once two reads agree (it can lag a mouse move); clear:
+    uncovered's, if given"""
+    if clear is not None:
+        clear(x, y)
+    hover(x, y)
+    text = fl_request("hint")["hint"].strip()
+    for _ in range(4):
+        again = fl_request("hint")["hint"].strip()
+        if again == text:
+            break
+        text = again
+    return text
+
 class PlaylistMouse:
     """FL in front, the playlist scrolled to a bar and track, the target track renamed to
     ROW_TOKEN, covering FL windows hidden as needed; everything (zoom too) is put back on exit"""
@@ -1256,14 +1270,7 @@ class PlaylistMouse:
         return fl_request("hint")["hint"].strip()
 
     def stable_hint(self, x, y):
-        """FL's hint at (x, y) once two reads agree (it can lag a mouse move)"""
-        text = self.hint(x, y)
-        for _ in range(4):
-            again = fl_request("hint")["hint"].strip()
-            if again == text:
-                break
-            text = again
-        return text
+        return hint_at(x, y, self.clear)
 
     def x_of(self, ticks):
         """The x of a time in the grid (a tick's first pixel), from the times read on the ruler at
@@ -2007,14 +2014,7 @@ class RecordFilter:
 
     def items_at(self, x, y):
         """The ticked filter items if FL's hint at (x, y) is the record button's, else None"""
-        hover(x, y)
-        text = fl_request("hint")["hint"].strip()
-        for _ in range(4):  # the hint can lag a mouse move
-            again = fl_request("hint")["hint"].strip()
-            if again == text:
-                break
-            text = again
-        match = RECORD_HINT.fullmatch(text)
+        match = RECORD_HINT.fullmatch(hint_at(x, y))
         return None if match is None else {item.strip() for item in (match[1] or "").split(",") if item.strip()}
 
     def find_button(self):
@@ -2251,13 +2251,15 @@ def close_boxes(boxes=("TNameEditForm",)):
 
 def menu_keys(keys):
     """Keys ("down", "up", "right", "left", "enter", "escape") to FL's open popup menu: API, the keys where it
-    fails"""
+    fails (each only while a menu is open: the API may have acted before its reply failed)"""
     if not keys:
         return
     try:
         fl_request("ui", keys=list(keys))
     except FLStudioError:
         for key in keys:
+            if not popups():
+                return
             press_keys({"down": VK_DOWN, "up": VK_UP, "right": VK_RIGHT, "left": 0x25, "enter": VK_RETURN,
                         "escape": VK_ESCAPE}[key])
             time.sleep(0.15)
@@ -3196,18 +3198,6 @@ def menu_item(rect, scale, items):
         y += height
     return None
 
-def hint_at(clear, x, y):
-    """FL's hint at (x, y) once two reads agree (it can lag a mouse move); clear: uncovered's"""
-    clear(x, y)
-    hover(x, y)
-    text = fl_request("hint")["hint"].strip()
-    for _ in range(4):
-        again = fl_request("hint")["hint"].strip()
-        if again == text:
-            break
-        text = again
-    return text
-
 def escape_menu():
     """Close an FL popup menu that FL's API can't close (Esc), then any other (close_boxes)"""
     if popups() and fl_is_in_front():
@@ -3240,7 +3230,7 @@ def send_switch(form, clear, view, dst):
 
     def target(x, y):
         """The track named by the send switch's hint at (x, y), else None"""
-        hint = hint_at(clear, x, y)
+        hint = hint_at(x, y, clear)
         seen.append(hint)
         return hint.split(marker, 1)[1] if marker in hint else None
     row = min(bar[1] for bar in bars) - SEND_ROW_UP * scale
@@ -3262,13 +3252,15 @@ def send_switch(form, clear, view, dst):
         strips[k] = target(middle + k * pitch, y)
         k += 1
     found = [k for k, name in strips.items() if name == view["dst"]]
-    if len(found) > 1:
-        # A shared name: the strips beside it must not name other tracks than dst's neighbours
-        found = [k for k in found if all(want is None or strips.get(k + side) in (None, want)
-                                         for side, want in ((-1, view["left"]), (1, view["right"])))]
+    if found and (len(found) > 1 or view["shared"] > 1):
+        # A shared name (the strip seen may be another track's): a strip beside it must name one of
+        # dst's neighbours, and neither may name another track
+        sides = [(side, want) for side, want in ((-1, view["left"]), (1, view["right"])) if want is not None]
+        found = [k for k in found if all(strips.get(k + side) in (None, want) for side, want in sides)
+                 and any(strips.get(k + side) == want for side, want in sides)]
         if len(found) != 1:
-            raise FLStudioError(f"Several mixer strips are named {view['dst']!r} and the strips beside them don't "
-                                f"tell which is mixer track {dst}: rename one and try again.")
+            raise FLStudioError(f"Several mixer tracks are named {view['dst']!r} and the strips beside them don't "
+                                f"tell which strip is mixer track {dst}: rename one and try again.")
     if not found:
         raise FLStudioError(f"Couldn't find {view['dst']}'s strip in the mixer (strips seen: "
                             f"{[name for name in strips.values() if name]}).")
@@ -3309,10 +3301,11 @@ def pick_sidechain_route(x, y, done):
     if wait_for(popups, lambda p: not p, 1.5):
         close_boxes()
 
-def route_sidechain(s, d, exits, warnings, done):
+def route_sidechain(s, d, routes, exits, warnings, done):
     """Add FL's sidechain route from mixer track s to d with the mixer's send switch (FL in front;
-    exits: the caller's ExitStack, which puts the mixer back; done: sidechain's undo bookkeeping).
-    Returns the tracks sending into d."""
+    routes: the tracks s sent to before, which must stay; exits: the caller's ExitStack, which puts
+    the mixer back; done: sidechain's undo bookkeeping). Returns whether FL's API shows the route
+    (else only FL's undo history does)."""
     view = fl_request("mixer_view", src=s, dst=d)
     if not view["visible"]:
         exits.callback(warn_if_fails, warnings, "Couldn't hide the mixer again", fl_request, "mixer_view", hide=True)
@@ -3321,15 +3314,18 @@ def route_sidechain(s, d, exits, warnings, done):
         x, y = send_switch(form, clear, view, d)
         start = fl_request("undo_state")
         pick_sidechain_route(x, y, done)
-    sources = wait_for(lambda: [t for t, _ in fl_request("sends_into", track=d)], lambda t: s in t, 1.0)
-    if s not in sources:
+    route = f"the sidechain route from {view['src']} to {view['dst']}"
+    shown = s in wait_for(lambda: [t for t, _ in fl_request("sends_into", track=d)], lambda t: s in t, 1.0)
+    if not shown:  # FL's API may not count a sidechain-only send
         made = history_added(start)
-        if not made:  # (None: a full history can't tell)
-            route = f"the sidechain route from {view['src']} to {view['dst']}"
+        if not made:  # (None: the history can't tell)
             raise FLStudioError(f"FL didn't add {route}." if made == 0 else f"Couldn't confirm FL added {route}.")
-        sources = sorted(set(sources) | {s})  # FL's API may not count a sidechain-only send
-    done.update(steps=done["steps"] + 1, sure=True)
-    return sources
+    done.update(steps=done["steps"] + 1, sure=True, route=True)
+    lost = set(routes) - {r["track"] for r in fl_request("get_mixer_track", track=s)["sends_to"]}
+    if lost:  # the menu's "... only" item
+        raise FLStudioError(f"Adding {route} removed {view['src']}'s other routes (to mixer track(s) "
+                            f"{', '.join(map(str, sorted(lost)))}).")
+    return shown
 
 def warn_if_fails(warnings, message, call, *args, **kwargs):
     """call(*args, **kwargs); its FLStudioError becomes a warning (for putting things back)"""
@@ -3357,15 +3353,20 @@ def input_row(listed, s, sources, names, given, new_route):
                      f"sending into its track: {', '.join(names[t] for t in sources)}): give input (1 = the "
                      "first it lists).")
 
-def limiter_window(d, slot, caption, exits, warnings):
-    """The Limiter's window, opened (and focused) through the API; closed again on exit if it was"""
-    if caption not in plugin_window_titles():
+def limiter_window(d, slot, caption, opened, exits, warnings):
+    """The Limiter's window, opened (and focused) through the API; closed again on exit if there are
+    more windows with its caption than when the call started (opened: their count then)"""
+    forms = lambda: [hwnd for hwnd, title in fl_forms("TPluginForm") if title == caption]
+    before = forms()
+    active = fl_request("active_effect", track=d, slot=slot)["active"]
+    after = wait_for(forms, lambda found: len(found) >= max(1, len(before)), 2.0)
+    if len(after) > opened:
         exits.callback(close_limiter, d, slot, caption, warnings)
-    fl_request("active_effect", track=d, slot=slot)
-    form = wait_for(lambda: next((hwnd for hwnd, title in fl_forms("TPluginForm") if title == caption), None),
-                    bool, 2.0)
-    if not form:
-        raise FLStudioError(f"The Limiter's window ({caption}) didn't open.")
+    new = [hwnd for hwnd in after if hwnd not in before]
+    form = new[0] if len(new) == 1 else after[0] if len(after) == 1 else None
+    if active != [d, slot] or form is None:
+        raise FLStudioError(f"Couldn't open the window of the Limiter in mixer track {d}'s slot {slot}"
+                            + (" (another window has its name)." if len(after) > 1 else "."))
     time.sleep(0.2)  # drawn
     return form
 
@@ -3394,7 +3395,7 @@ def sidechain_selector(form, clear):
     seen = []
     for dx, dy in [spot] + spots:
         x, y = right - dx * scale, bottom - dy * scale
-        hint = hint_at(clear, x, y)
+        hint = hint_at(x, y, clear)
         if hint.startswith(SIDECHAIN_HINT):
             return x, y
         seen.append(hint)
@@ -3407,7 +3408,7 @@ def pick_input(form, clear, x, y, row_for, done):
     half_x, half_y = SELECTOR_HALF[0] * scale, SELECTOR_HALF[1] * scale
 
     def look():
-        hint_at(clear, x, y)  # the mouse on it both times (hovering may change its look)
+        hint_at(x, y, clear)  # the mouse on it both times (hovering may change its look)
         color = screen_grab(x - half_x, y - half_y, x + half_x, y + half_y)
         return [color(px, py) for px in range(int(x - half_x), int(x + half_x), 2)
                 for py in range(int(y - half_y), int(y + half_y), 2)]
@@ -3427,7 +3428,7 @@ def pick_input(form, clear, x, y, row_for, done):
         pick = row_for(rows - 1)
         done["sure"] = False  # (FL's undo steps for the input aren't known)
         click((left + right) // 2, top + LINK_MENU_PAD * scale / 2 + (pick + 0.5) * row)
-        if wait_for(popups, bool, 1.0):
+        if wait_for(popups, lambda p: not p, 1.0):
             raise FLStudioError("The Limiter's SIDECHAIN menu didn't close.")
     except BaseException:
         escape_menu()
@@ -3435,38 +3436,56 @@ def pick_input(form, clear, x, y, row_for, done):
     changed = lambda after: sum(sum(abs(a - b) for a, b in zip(p, q)) > 40 for p, q in zip(before, after)) >= 3
     return changed(wait_for(look, changed, 1.0))
 
-def comp_params(given, track, slot, added, warnings):
-    """Set the Limiter's compressor params given (an added one's defaults first); {param: text shown}"""
-    comp = {}
+def comp_values(given, track, slot, added):
+    """{param: 0-1 value} for the Limiter's compressor params given (an added one's defaults
+    first), looked up before anything changes, so a text it can't show fails first"""
+    args, values = plugin_args("", str(track), slot), {}
     for param, value in given.items():
         default = added and value is None and DUCK_DEFAULTS.get(param)
         if value is None and not default:
             continue
         try:
-            shown = set_plugin_param(param, default if value is None else value, track=str(track), slot=slot)
+            values[param] = resolve_values([default if value is None else value], param, args)[0]
         except ValueError:
             if param != "Comp ratio" or not default:
                 raise
-            shown = set_plugin_param(param, "1:4", track=str(track), slot=slot)  # if FL writes ratios 1:x
+            values[param] = resolve_values(["1:4"], param, args)[0]  # if FL writes ratios 1:x
+    return values
+
+def set_comp(values, track, slot, warnings):
+    """Set the Limiter's params to comp_values' values; {param: text FL shows}"""
+    comp = {}
+    for param, value in values.items():
+        shown = set_plugin_param(param, value, track=str(track), slot=slot)
         if isinstance(shown, dict):
             warnings += shown["warnings"]
             shown = shown["result"]
         comp[param] = shown
     return comp
 
-def undo_own(start, done, error):
+UNCOUNTED = "FL's undo history can't be counted (full, or something was undone before)"
+
+def undo_own(start, done, s, d):
     """After an error, undo what sidechain added: counted from FL's history, else its own steps
-    when it knows them all (done)"""
-    try:
-        made = history_added(start)
-        if made is None and not done["sure"]:
-            raise FLStudioError("FL's undo history is full, so its steps can't be counted: nothing undone. "
-                                "Check the mixer and undo them yourself.")
-        made = done["steps"] if made is None else made
+    when it knows them all (done; then checked through the API, and redone if they weren't its
+    own). FLStudioError if it couldn't."""
+    made = history_added(start)
+    if made is not None:
         if made:
             move_history(made, undo=True)
-    except FLStudioError as undo_error:
-        raise FLStudioError(f"{error} Then couldn't undo its changes: {undo_error}") from error
+        return
+    if not done["sure"]:
+        raise FLStudioError(f"{UNCOUNTED}: nothing undone. Check the mixer and undo the changes yourself.")
+    if not done["steps"]:
+        return
+    move_history(done["steps"], undo=True)
+    route_left = done.get("route") and s in [t for t, _ in fl_request("sends_into", track=d)]
+    added_left = done.get("added") is not None and any(
+        e["slot"] == done["added"] for e in fl_request("get_mixer_track", track=d)["effects"])
+    if route_left or added_left:
+        move_history(done["steps"], undo=False)
+        raise FLStudioError(f"{UNCOUNTED}, and undoing {done['steps']} step(s) didn't remove the changes, so they "
+                            "were redone: undo them yourself.")
 
 def sidechain(src: str, dst: str, slot: int | None = None, thr: str | None = None, ratio: str | None = None,
               att: str | None = None, rel: str | None = None, knee: str | None = None, input: int | None = None):
@@ -3503,6 +3522,12 @@ def sidechain(src: str, dst: str, slot: int | None = None, thr: str | None = Non
     if slot is None:
         slot = next((k for k in sorted(effects) if effects[k]["plugin"] == LIMITER), None)
     added = slot is None
+    name = LIMITER if added else effects[slot].get("name", LIMITER)
+    caption = fl_request("effect_caption", track=d, **({"name": LIMITER} if added else {"slot": slot}))
+    opened = plugin_window_titles().count(caption)  # (before add_effect, which opens the window)
+    if opened and any(k != slot and e.get("name", e["plugin"]) == name for k, e in effects.items()):
+        raise ValueError(f"Mixer track {d} has more than one effect named {name} and one's window is open: close "
+                         "it and try again.")
     given = {"Comp threshold": thr, "Comp ratio": ratio, "Comp attack time": att, "Comp release time": rel,
              "Comp knee": knee}
     names = {s: source["name"], d: target["name"]}
@@ -3517,20 +3542,23 @@ def sidechain(src: str, dst: str, slot: int | None = None, thr: str | None = Non
             if isinstance(slot, dict):
                 warnings += slot["warnings"]
                 slot = slot["result"]
-            done.update(steps=steps, sure=True)
-        name = LIMITER if added else effects[slot].get("name", LIMITER)
-        caption = f"{name} ({target['name']})"
+            done.update(steps=steps, sure=True, added=slot)
+        values = comp_values(given, d, slot, added)
         with contextlib.ExitStack() as exits:
             exits.enter_context(fl_in_front(warnings))
             exits.enter_context(cursor_kept())
             exits.callback(warn_if_fails, warnings, f"Couldn't make mixer track {previous} the current one again",
                            fl_request, "select", mixer_track=previous)
-            new_route = not any(route["track"] == d for route in source["sends_to"])
-            sources = route_sidechain(s, d, exits, warnings, done) if new_route else None
+            routes = [route["track"] for route in source["sends_to"]]
+            new_route = d not in routes
+            shown = route_sidechain(s, d, routes, exits, warnings, done) if new_route else True
+            if not shown and input is None:
+                raise FLStudioError(f"FL's API doesn't show the sidechain route from {names[s]} to {names[d]}, so the "
+                                    "Limiter's input for it isn't known: give input (1 = the first source it lists).")
             into = fl_request("sends_into", track=d)
             names.update(dict(into))
-            sources = sources or [t for t, _ in into]
-            form = limiter_window(d, slot, caption, exits, warnings)
+            sources = [t for t, _ in into]
+            form = limiter_window(d, slot, caption, opened, exits, warnings)
             with uncovered(form, warnings) as clear:
                 x, y = sidechain_selector(form, clear)
                 row_for = lambda listed: input_row(listed, s, sources, names, input, new_route)
@@ -3539,10 +3567,20 @@ def sidechain(src: str, dst: str, slot: int | None = None, thr: str | None = Non
                 if new_route:  # the input couldn't have been src before
                     raise FLStudioError("The Limiter's SIDECHAIN input didn't change.")
                 warnings.append("The Limiter's SIDECHAIN display didn't change: it may have had that input already.")
-        comp = comp_params(given, d, slot, added, warnings)
+        comp = set_comp(values, d, slot, warnings)
     except BaseException as error:
-        undo_own(start, done, error)
-        raise
+        notes, undo_failed = [], False
+        try:
+            undo_own(start, done, s, d)
+        except FLStudioError as undo_error:
+            notes.append(f"Then couldn't undo its changes: {undo_error}")
+            undo_failed = True
+        if warnings:  # (from putting things back)
+            notes.append(f"Also: {'; '.join(warnings)}")
+        if not notes or not (undo_failed or isinstance(error, (ValueError, FLStudioError))):
+            raise
+        kind = ValueError if isinstance(error, ValueError) and not undo_failed else FLStudioError
+        raise kind(" ".join([str(error)] + notes)) from error
     result = {"slot": slot}
     if added:
         result["added"] = True

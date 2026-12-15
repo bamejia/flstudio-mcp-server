@@ -337,21 +337,30 @@ def req_active_effect(track=None, slot=None):
     return {"active": active, "name": plugins.getPluginName(*active, True) if active is not None else None,
             "focused": ui.getFocusedFormCaption()}
 
+def effect_caption(t, name):
+    """The window caption of an effect named name on mixer track t, as Windows lists it: the
+    name, then "(<mixer track name>)", with an invisible marker character after each (an
+    instrument's window with the same name and mixer track has the same caption)"""
+    return f"{name}\ue5a0 ({mixer.getTrackName(t)})\ue5ff"
+
 def req_effect_windows(captions):
-    """[track, slot, caption] of the mixer effects whose window caption is one of these (FL's
-    open plugin windows, as Windows lists them: the effect's name, then "(<mixer track name>)",
-    with an invisible marker character after each; an instrument's window with the same name
-    and mixer track has the same caption)"""
+    """[track, slot, caption] of the mixer effects whose window caption (effect_caption) is one
+    of these (FL's open plugin windows)"""
     captions = set(captions)
     found = []
     for t in range(last_mixer_track() + 1):
-        suffix = f"\ue5a0 ({mixer.getTrackName(t)})\ue5ff"
         for s in range(MIXER_SLOTS):
             if plugins.isValid(t, s):
-                caption = plugins.getPluginName(t, s, True) + suffix
+                caption = effect_caption(t, plugins.getPluginName(t, s, True))
                 if caption in captions:
                     found.append([t, s, caption])
     return found
+
+def req_effect_caption(track, slot=None, name=None):
+    """The window caption (effect_caption) of the effect in a mixer track's slot, or of one
+    named name there"""
+    t = find_mixer_track(track)
+    return effect_caption(t, plugins.getPluginName(t, int(slot), True) if name is None else name)
 
 def req_sends_into(track):
     """[track, name] of the mixer tracks with an active send into a mixer track, in track order"""
@@ -363,8 +372,8 @@ def req_mixer_view(src=None, dst=None, hide=False):
     """Show and focus the mixer, scrolled so mixer track dst's strip shows, with src the current
     track (selected without scrolling to it: its send switches show on the other strips). Returns
     whether the mixer showed before and the names the server finds strips by: src's, dst's and its
-    neighbours' (None for a strip without a send switch: Master, past the last insert, src). hide:
-    only hide the mixer."""
+    neighbours' (None for a strip without a send switch: Master, past the last insert, src), and
+    shared: how many mixer tracks have dst's name. hide: only hide the mixer."""
     if hide:
         ui.hideWindow(midi.widMixer)
         return None
@@ -376,8 +385,9 @@ def req_mixer_view(src=None, dst=None, hide=False):
     mixer.setTrackNumber(s, 0)
     last = last_mixer_track()
     name = lambda t: mixer.getTrackName(t) if 1 <= t <= last and t != s else None
+    shared = sum(mixer.getTrackName(t) == mixer.getTrackName(d) for t in range(last + 1))
     return {"visible": visible, "src": mixer.getTrackName(s), "dst": mixer.getTrackName(d),
-            "left": name(d - 1), "right": name(d + 1)}
+            "left": name(d - 1), "right": name(d + 1), "shared": shared}
 
 def req_channels_on(track):
     """Indices of the channels routed to a mixer track"""
@@ -1034,6 +1044,7 @@ REQUEST_HANDLERS = {
     "ui": req_ui,
     "active_effect": req_active_effect,
     "effect_windows": req_effect_windows,
+    "effect_caption": req_effect_caption,
     "channels_on": req_channels_on,
     "sends_into": req_sends_into,
     "mixer_view": req_mixer_view,
