@@ -627,7 +627,7 @@ UNIT_PREFIXES = {"k": 1e3, "m": 1e-3, "µ": 1e-6, "u": 1e-6}
 NUMBER = re.compile(r"([-+]?(?:inf|\d+(?:[.,]\d+)?|[.,]\d+))\s*([^\d\s]*)", re.IGNORECASE)
 LATE_TEXT_WAIT = 1.0  # s a late plugin gets to show a value's text while its lag is unknown
 LATE_TEXT_MIN = 0.3  # s the least wait for a text that doesn't change, once a lag is known
-FORM = re.compile(r"[a-z]+|[#♯♭/]")
+FORM = re.compile(r"[a-z]+|[#♯♭/]|(?<=\d)\.(?!\d)")  # (a dot after a number: dotted "1/16.")
 DIGITS = re.compile(r"\d+(?:[.,]\d+)?")
 
 class SameText(ValueError):
@@ -649,7 +649,8 @@ def number_parts(text):
 
 def form(text):
     """What a display text says besides its first number and unit: its words and signs, and its
-    other numbers ("50% right" -> ["right"], []; "1/16" -> [], [16.0]; "C#4" -> ["c", "#"], [])"""
+    other numbers ("50% right" -> ["right"], []; "1/16" -> [], [16.0]; "1/16." -> ["."], [16.0];
+    "C#4" -> ["c", "#"], [])"""
     text = (text or "").lower()
     match = NUMBER.search(text)
     rest = text[:match.start()] + " " + text[match.end():] if match else text
@@ -657,7 +658,7 @@ def form(text):
 
 def same_form(shown, text):
     """Whether a display text has the words, signs and other numbers of the text asked for, no more
-    and no fewer: "50% left" isn't "50% right" or "50%", "1/16T" isn't "1/16", "C#4" isn't "C4\""""
+    and no fewer: "50% left" isn't "50% right" or "50%", "1/16T" or "1/16." isn't "1/16", "C#4" isn't "C4\""""
     return form(shown) == form(text)
 
 def shows(shown, text):
@@ -700,10 +701,16 @@ class LateProbe:
     def shown(self):
         return fl_request("param_state", param=self.param, **self.args)["display"] or ""
 
+    def state(self):
+        """(the parameter's value now, its text now); the first read is the original to put back"""
+        state = fl_request("param_state", param=self.param, exact=True, **self.args)
+        if self.original is None:
+            self.original, self.original_text = state["value"], state["display"] or ""
+        return state["value"], state["display"] or ""
+
     def text_at(self, value):
         if self.original is None:
-            state = fl_request("param_state", param=self.param, exact=True, **self.args)
-            self.original, self.original_text = state["value"], state["display"] or ""
+            self.state()
         old = self.shown()
         fl_request("set_param", param=self.param, value=value, **self.args)
         start = time.time()
@@ -726,11 +733,25 @@ class LateProbe:
         self.known[value] = text
         return text
 
-    def check(self, value, ok):
-        """Set value and return its settled text; one that isn't ok(text) yet gets the full wait
-        (its text may come later than the lags seen so far, if FL is busy)"""
+    def away(self, value, ok):
+        """Set a value other than value whose own text shows and isn't ok(text) (a known one, else an
+        end), so no text left over from an earlier value can pass the check of value; that value,
+        or None if the few tried all showed an ok text"""
+        now, now_text = self.state()
+        known = {0.0: None, 1.0: None, self.original: self.original_text, **self.known}  # None: not read yet
+        tries = [v for v, t in known.items() if v not in (value, now) and not (t and ok(t))]
+        # Known texts that differ from the one shown first: a text that doesn't change takes a wait
+        tries.sort(key=lambda v: 1 if known[v] is None else 2 if known[v] == now_text else 0)
+        for other in tries[:3]:
+            if not ok(self.text_at(other)):
+                return other
+        return None
+
+    def check(self, value, ok, wait=LATE_TEXT_WAIT):
+        """Set value and return its settled text; one that isn't ok(text) yet is waited for up to
+        wait s more (a late text may come later than the lags seen so far, if FL is busy)"""
         shown = self.text_at(value)
-        deadline = time.time() + LATE_TEXT_WAIT
+        deadline = time.time() + wait
         while not ok(shown) and time.time() < deadline:
             time.sleep(0.02)
             shown = self.shown()
@@ -873,13 +894,17 @@ def text_value(text, fast, slow):
             slow.late = True  # a late plugin (Vital) shows the old text all through one request
         else:
             slow.lags = slow.lags or [0.0]  # its texts change within a request: no long waits
-            shown = slow.check(value, ok)
+            other = slow.away(value, ok)
+            shown = slow.check(value, ok, wait=0)
             if ok(shown):
                 return value
-            if fast([value])[0] == shown:  # its texts in one request were right: no value shows it
+            # One request at a value whose settled text differs: if it shows that text, the texts in
+            # one request were right and no value shows the text asked for
+            if other is not None and slow.known[other] != shown and fast([other])[0] == slow.known[other]:
                 raise refuse(shown)
     # Late, or its texts in one request misled: one value per request
     value = param_value(text, slow, late=True)
+    slow.away(value, ok)
     shown = slow.check(value, ok)
     if not ok(shown):
         raise refuse(shown)
