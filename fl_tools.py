@@ -1539,7 +1539,9 @@ class PlaylistMouse:
         want = ROW_TOKEN if not hasattr(self, "row_y") else self.name
         if track_hint(self.hint(self.names_x, y))[0] != want:
             shown = self.stable_hint(self.names_x, y)  # FL's hint can lag a mouse move
-            if track_hint(shown)[0] != want:
+            if track_hint(shown)[0] == want:
+                view_log(f"track names hint lagged at y {y}")
+            else:
                 view_log(f"rows moved: at y {y} the track names show {shown!r}, not {want!r}")
                 raise FLStudioError(f"The playlist's track rows moved (FL's hint over track {self.track}'s name: "
                                     f"{shown!r}); nothing clicked.")
