@@ -353,6 +353,32 @@ def req_effect_windows(captions):
                     found.append([t, s, caption])
     return found
 
+def req_sends_into(track):
+    """[track, name] of the mixer tracks with an active send into a mixer track, in track order"""
+    t = find_mixer_track(track)
+    return [[s, mixer.getTrackName(s)] for s in range(last_mixer_track() + 1)
+            if s != t and mixer.getRouteSendActive(s, t)]
+
+def req_mixer_view(src=None, dst=None, hide=False):
+    """Show and focus the mixer, scrolled so mixer track dst's strip shows, with src the current
+    track (selected without scrolling to it: its send switches show on the other strips). Returns
+    whether the mixer showed before and the names the server finds strips by: src's, dst's and its
+    neighbours' (None for a strip without a send switch: Master, past the last insert, src). hide:
+    only hide the mixer."""
+    if hide:
+        ui.hideWindow(midi.widMixer)
+        return None
+    s, d = find_mixer_track(src), find_mixer_track(dst)
+    visible = bool(ui.getVisible(midi.widMixer))
+    ui.showWindow(midi.widMixer)
+    ui.setFocused(midi.widMixer)
+    mixer.setTrackNumber(d, getattr(midi, "curfxScrollToMakeVisible", 1))
+    mixer.setTrackNumber(s, 0)
+    last = last_mixer_track()
+    name = lambda t: mixer.getTrackName(t) if 1 <= t <= last and t != s else None
+    return {"visible": visible, "src": mixer.getTrackName(s), "dst": mixer.getTrackName(d),
+            "left": name(d - 1), "right": name(d + 1)}
+
 def req_channels_on(track):
     """Indices of the channels routed to a mixer track"""
     t = find_mixer_track(track)
@@ -1009,6 +1035,8 @@ REQUEST_HANDLERS = {
     "active_effect": req_active_effect,
     "effect_windows": req_effect_windows,
     "channels_on": req_channels_on,
+    "sends_into": req_sends_into,
+    "mixer_view": req_mixer_view,
     "get_channel": req_get_channel,
     "prepare_piano_roll": req_prepare_piano_roll,
     "piano_roll_step": req_piano_roll_step,
