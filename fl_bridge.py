@@ -98,9 +98,22 @@ def open_output_port():
         raise IOError(f"No MIDI output named '{OUTPUT_PORT_NAME}'.{hint} Available outputs: {mido.get_output_names()}")
     return mido.open_output(names[0])
 
+# FL Studio hears its own replies too (one loopMIDI port both ways), and a message sent while it
+# still takes in a long reply's echo can be lost: 3 in 4 requests sent at once after a whole Vital's
+# get_plugin_params (310 chunks) timed out, 1 in 5 after 5 ms, none after 15 ms (2026-12-15). So a
+# message waits until FL has had ECHO_WAIT per chunk of the last message it sent.
+ECHO_WAIT = 0.0003  # s per chunk (310 chunks -> 93 ms, 6x the gap that sufficed)
+_quiet_at = 0.0  # time.perf_counter() at which FL has taken in its last message's echo
+
+def wait_for_echo():
+    wait = _quiet_at - time.perf_counter()
+    if wait > 0:
+        time.sleep(wait)
+
 def send(msg):
     """Send a MIDI message, reopening the port once if loopMIDI dropped it"""
     global output_port
+    wait_for_echo()
     if output_port is None:
         output_port = open_output_port()
     try:
@@ -123,6 +136,7 @@ def on_fl_message(msg):
         print(f"Error handling MIDI from FL Studio: {type(e).__name__}: {e}", file=sys.stderr)
 
 def handle_sysex(data):
+    global _quiet_at
     msg_type, msg_id = data[1], data[2]
     index = (data[3] << 7) | data[4]
     count = (data[5] << 7) | data[6]
@@ -134,6 +148,8 @@ def handle_sysex(data):
     if len(chunks) < count:
         return
     del _partial_sysex[key]
+    if msg_type != SYSEX_REQUEST:  # FL's message, not a request's echo
+        _quiet_at = time.perf_counter() + ECHO_WAIT * count
     payload = json.loads(b''.join(chunks[i] for i in range(count)).decode('ascii'))
     if msg_type == SYSEX_LOG:
         fl_log.append((time.time(), str(payload)))
