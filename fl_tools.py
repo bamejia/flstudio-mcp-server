@@ -619,9 +619,10 @@ def get_plugin_params(channel: str = "", track: str = "", slot: int | None = Non
 # and the parameter put back. Most plugins update the text at once, so probe_param tries a
 # row of values in one request. Some (Vital) update it only a moment after the request: that
 # row then shows the old text at every value, so LateProbe sets one value per request and
-# waits for its text. Numbers are bracketed and the bracket narrowed; other texts are matched
-# against the labels seen. The value found is set once more and its settled text checked: a
-# text no value shows is refused, never replaced by a guess.
+# waits for its text (texts read are reused for a call's other texts). Numbers are bracketed
+# and the bracket narrowed; other texts are matched against the labels seen. The value found is
+# set once more and its settled text checked: a text no value shows is refused, never replaced
+# by a guess.
 UNIT_PREFIXES = {"k": 1e3, "m": 1e-3, "µ": 1e-6, "u": 1e-6}
 NUMBER = re.compile(r"([-+]?(?:inf|\d+(?:[.,]\d+)?|[.,]\d+))\s*([^\d\s]*)", re.IGNORECASE)
 LATE_TEXT_WAIT = 1.0  # s a late plugin gets to show a value's text while its lag is unknown
@@ -646,11 +647,6 @@ def number_parts(text):
     decimals = len(digits.split(".")[1]) if "." in digits else 0
     return float(digits) * scale, unit, 10 ** -decimals * scale
 
-def parse_number(text):
-    """(value in base units, unit) of a display text such as "1.2 kHz" -> (1200, "hz"), else None"""
-    parts = number_parts(text)
-    return parts and parts[:2]
-
 def form(text):
     """What a display text says besides its first number and unit: its words and signs, and its
     other numbers ("50% right" -> ["right"], []; "1/16" -> [], [16.0]; "C#4" -> ["c", "#"], [])"""
@@ -660,10 +656,9 @@ def form(text):
     return FORM.findall(rest), [float(d.replace(",", ".")) for d in DIGITS.findall(rest)]
 
 def same_form(shown, text):
-    """Whether a display text has the words, signs and other numbers of the text asked for (it may
-    have more): "50% left" isn't "50% right", "1/1" isn't "1/16\""""
-    (want_words, want_numbers), (got_words, got_numbers) = form(text), form(shown)
-    return set(want_words) <= set(got_words) and got_numbers[:len(want_numbers)] == want_numbers
+    """Whether a display text has the words, signs and other numbers of the text asked for, no more
+    and no fewer: "50% left" isn't "50% right" or "50%", "1/16T" isn't "1/16", "C#4" isn't "C4\""""
+    return form(shown) == form(text)
 
 def shows(shown, text):
     """Whether FL's display text shows the text asked for: the same number to the coarser of
@@ -681,13 +676,15 @@ def shows(shown, text):
 class LateProbe:
     """probe(values) -> their texts, for plugins that update a text only a moment after the
     request that set it (Vital): one value per request, its text read until it changes and
-    holds. The parameter is put back on exit, and its text waited for, so the next reader
-    doesn't take that late text for its own."""
+    holds; a value's text is read once. The parameter is put back on exit, and its text waited
+    for, so the next reader doesn't take that late text for its own."""
 
     def __init__(self, param, args):
         self.param, self.args = param, args
         self.original = self.original_text = None
         self.lags = []  # how long each text change took
+        self.known = {}  # value -> its text
+        self.late = False  # its texts come only after the request (one request showed one text)
 
     def __enter__(self):
         return self
@@ -716,21 +713,32 @@ class LateProbe:
         while text == old and time.time() - start < wait:
             time.sleep(0.02)
             text = self.shown()
-        if text == old:
-            return text  # this value shows the same text
-        self.lags.append(time.time() - start)
-        # Let it hold a moment: a text that changed between requests can be an earlier value's
-        hold, deadline = max(0.05, max(self.lags)), time.time() + LATE_TEXT_WAIT
-        until = time.time() + hold
-        while time.time() < min(until, deadline):
-            time.sleep(0.02)
-            later = self.shown()
-            if later != text:
-                text, until = later, time.time() + hold
+        if text != old:  # (else this value shows the same text)
+            self.lags.append(time.time() - start)
+            # Let it hold a moment: a text that changed between requests can be an earlier value's
+            hold, deadline = max(0.05, max(self.lags)), time.time() + LATE_TEXT_WAIT
+            until = time.time() + hold
+            while time.time() < min(until, deadline):
+                time.sleep(0.02)
+                later = self.shown()
+                if later != text:
+                    text, until = later, time.time() + hold
+        self.known[value] = text
         return text
 
+    def check(self, value, ok):
+        """Set value and return its settled text; one that isn't ok(text) yet gets the full wait
+        (its text may come later than the lags seen so far, if FL is busy)"""
+        shown = self.text_at(value)
+        deadline = time.time() + LATE_TEXT_WAIT
+        while not ok(shown) and time.time() < deadline:
+            time.sleep(0.02)
+            shown = self.shown()
+        self.known[value] = shown
+        return shown
+
     def __call__(self, values):
-        return [self.text_at(value) for value in values]
+        return [self.known[value] if value in self.known else self.text_at(value) for value in values]
 
 def numbers_in_form(texts, text):
     """number_parts of each text in the form of the text asked for (same_form), else None"""
@@ -743,17 +751,23 @@ def closest(target, values, numbers):
     return min(found)[1:] if found else None
 
 def halve(text, target, grid, numbers, best, probe, steps=12):
-    """Late plugins: bisect from the closest grid value towards the neighbour whose number is
-    on the target's other side (else one showing a label or another form, where the range may
-    go on); stops once FL shows the target to its own last digit"""
+    """Late plugins: bisect between the neighbouring grid values whose numbers bracket the target,
+    the pair nearest the closest value (else from the closest towards a neighbour showing a label
+    or another form, where the range may go on); stops once FL shows the target to its own last
+    digit"""
     i = grid.index(best[0])
-    sides = [j for j in (i - 1, i + 1) if 0 <= j < len(grid)]
-    side = next((j for j in sides if numbers[j]
-                 and min(numbers[i][0], numbers[j][0]) <= target <= max(numbers[i][0], numbers[j][0])),
-                next((j for j in sides if numbers[j] is None), None))
-    if side is None:
-        return best[0]  # no neighbour brackets it (a stepped or turning parameter): the closest seen
-    (a, na), b = (grid[i], numbers[i][0]), grid[side]
+    if abs(numbers[i][0] - target) < numbers[i][2] / 2:
+        return best[0]  # the grid already shows it
+    pairs = [j for j in range(len(grid) - 1) if numbers[j] and numbers[j + 1]
+             and min(numbers[j][0], numbers[j + 1][0]) <= target <= max(numbers[j][0], numbers[j + 1][0])]
+    if pairs:  # (on a plateau of one shown number the closest value can be its far end)
+        a = min(pairs, key=lambda j: abs(j + 0.5 - i))
+        a, b = (a, a + 1) if abs(a - i) <= abs(a + 1 - i) else (a + 1, a)
+    else:
+        a, b = i, next((j for j in (i - 1, i + 1) if 0 <= j < len(grid) and numbers[j] is None), None)
+        if b is None:
+            return best[0]  # nothing brackets it (a stepped or turning parameter): the closest seen
+    (a, na), b = (grid[a], numbers[a][0]), grid[b]
     for _ in range(steps):
         mid = (a + b) / 2
         parts = numbers_in_form(probe([mid]), text)[0]
@@ -770,15 +784,40 @@ def halve(text, target, grid, numbers, best, probe, steps=12):
             b = mid
     return best[0]
 
+FINE_ROW = [i / 512 for i in range(513)]
+
+def matching(text, values, texts):
+    """The middle of the values whose text is the text asked for, else shows it (a label's start,
+    or the number in its form), or None"""
+    for match in (lambda t: t.lower() == text.lower(), lambda t: shows(t, text)):
+        hits = [v for v, t in zip(values, texts) if match(t)]
+        if hits:
+            return hits[len(hits) // 2]
+    return None
+
+def label_value(text, values, texts, probe, late):
+    """param_value for a label, or a number in a form few values show ("C#4" among note names): a
+    value whose text matches, else one in a finer row (not late: that's one request)"""
+    value = matching(text, values, texts)
+    if value is None and not late:
+        texts = probe(FINE_ROW)
+        value = matching(text, FINE_ROW, texts)
+    if value is None:
+        raise ValueError(f"No value shows {text!r}. It shows e.g. {', '.join(dict.fromkeys(texts))[:300]}")
+    return value
+
 def param_value(text, probe, late=False):
     """The 0-1 value at which a parameter displays text; probe(values) -> their texts. late:
-    every value tried takes a request and a wait (LateProbe), so fewer are tried: the ends
-    first, a coarser row, then halving. Raises SameText if every value tried shows one text."""
+    probe is a LateProbe and every value tried takes a request and a wait, so fewer are tried:
+    the ends first, a coarser row, then halving. Raises SameText if every value tried shows one
+    text."""
     target = number_parts(text)
     size = 64 if not late else 16 if target else 32
     grid = [i / size for i in range(size + 1)]
     if late:
         ends = probe([0.0, 1.0])
+        if ends[0] == ends[1]:  # (or 1's text came after the wait)
+            ends[1] = probe.check(1.0, lambda shown: shown != ends[0])
         if ends[0] == ends[1]:
             raise SameText(f"This parameter shows {ends[0]!r} at 0 and at 1 (even after waiting {LATE_TEXT_WAIT:g} s "
                            "for its text): give a 0-1 value.")
@@ -787,22 +826,10 @@ def param_value(text, probe, late=False):
         texts = probe(grid)
     if len(set(texts)) == 1:
         raise SameText(f"This parameter shows {texts[0]!r} at every value tried: give a 0-1 value.")
-    if target is None:
-        values, labels = grid, texts
-        for finer in ((i / 512 for i in range(513)), None):  # a finer row for labels the first one skipped
-            for match in (lambda t: t.lower() == text.lower(), lambda t: t.lower().startswith(text.lower())):
-                hits = [v for v, t in zip(values, labels) if match(t)]
-                if hits:
-                    return hits[len(hits) // 2]
-            if late or finer is None:
-                break
-            values = list(finer)
-            labels = probe(values)
-        raise ValueError(f"No value shows {text!r}. It shows e.g. {', '.join(dict.fromkeys(labels))[:300]}")
-    numbers = numbers_in_form(texts, text)
+    numbers = numbers_in_form(texts, text) if target else []
     seen = [(n[0], t) for n, t in zip(numbers, texts) if n]
-    if not seen:
-        raise ValueError(f"No value shows a number like {text!r} ({texts[0]!r} to {texts[-1]!r}).")
+    if not seen:  # a label, or a number in a form few values show
+        return label_value(text, grid, texts, probe, late)
     units = {n[1] for n in numbers if n}
     if target[1] and target[1] not in units:
         raise ValueError(f"This parameter shows {texts[0]!r} to {texts[-1]!r}, not {target[1]!r}")
@@ -812,7 +839,7 @@ def param_value(text, probe, late=False):
             raise ValueError(f"No value shows {text!r} ({texts[0]!r} to {texts[-1]!r}).")
         return hits[0] if target[0] < 0 else hits[-1]
     # Out of range: only where every value tried shows such a number (a label at an end, "Off",
-    # may hide more of the range; the check in find_value refuses what no value shows)
+    # may hide more of the range; the check in text_value refuses what no value shows)
     (low, low_text), (high, high_text) = min(seen), max(seen)
     if len(seen) == len(texts) and ((target[0] < low and not shows(low_text, text))
                                     or (target[0] > high and not shows(high_text, text))):
@@ -820,32 +847,50 @@ def param_value(text, probe, late=False):
     best = closest(target[0], grid, numbers)
     if late:
         return halve(text, target[0], grid, numbers, best, probe)
-    best = best[0]
+    best, shown = best[0], any(shows(t, text) for t in texts)
     low, high = max(best - 1 / 64, 0.0), min(best + 1 / 64, 1.0)
     for _ in range(3):  # narrow around the closest value
         values = [low + (high - low) * i / 32 for i in range(33)]
-        best = (closest(target[0], values, numbers_in_form(probe(values), text)) or (best,))[0]
+        texts = probe(values)
+        shown = shown or any(shows(t, text) for t in texts)
+        best = (closest(target[0], values, numbers_in_form(texts, text)) or (best,))[0]
         step = (high - low) / 32
         low, high = max(best - step, 0.0), min(best + step, 1.0)
+    if not shown:  # not near the closest number in its form (note names: "C4" is far from "C3")
+        fine = matching(text, FINE_ROW, probe(FINE_ROW))
+        best = best if fine is None else fine
     return best
 
-def find_value(text, param, args):
-    """The 0-1 value at which a plugin parameter shows a display text, checked by setting it
-    and reading its settled text (the parameter is put back); ValueError if none shows it"""
-    fast = lambda values: fl_request("probe_param", param=param, values=values, **args)["texts"]
-    with LateProbe(param, args) as late:
+def text_value(text, fast, slow):
+    """find_values for one text: fast(values) -> their texts in one request; slow: LateProbe"""
+    ok = lambda shown: shows(shown, text)
+    refuse = lambda shown: ValueError(f"No value of {slow.param!r} shows {text!r}: the closest shows {shown!r}. "
+                                      "Give a 0-1 value.")
+    if not slow.late:
         try:
             value = param_value(text, fast)
-            if shows(late([value])[0], text):
-                return value
         except SameText:
-            pass  # a late plugin (Vital) shows the old text all through one request
-        # Late, or its texts in one request misled: one value per request
-        value = param_value(text, late, late=True)
-        shown = late([value])[0]
-    if not shows(shown, text):
-        raise ValueError(f"No value of {param!r} shows {text!r}: the closest shows {shown!r}. Give a 0-1 value.")
+            slow.late = True  # a late plugin (Vital) shows the old text all through one request
+        else:
+            slow.lags = slow.lags or [0.0]  # its texts change within a request: no long waits
+            shown = slow.check(value, ok)
+            if ok(shown):
+                return value
+            if fast([value])[0] == shown:  # its texts in one request were right: no value shows it
+                raise refuse(shown)
+    # Late, or its texts in one request misled: one value per request
+    value = param_value(text, slow, late=True)
+    shown = slow.check(value, ok)
+    if not ok(shown):
+        raise refuse(shown)
     return value
+
+def find_values(texts, param, args):
+    """{text: the 0-1 value at which a plugin parameter shows it}, each checked by setting it and
+    reading its settled text (the parameter is put back); ValueError if no value shows one"""
+    fast = lambda values: fl_request("probe_param", param=param, values=values, **args)["texts"]
+    with LateProbe(param, args) as slow:
+        return {text: text_value(text, fast, slow) for text in dict.fromkeys(texts)}
 
 def display_text(value):
     """value as a display text ("-6 dB"; also a bare number outside 0-1 given as text, "12",
@@ -858,15 +903,13 @@ def display_text(value):
     except ValueError:
         return text
 
-def resolve_value(value, param, args):
-    """A 0-1 value as given, or the one for a display text (find_value)"""
-    text = display_text(value)
-    if text is not None:
-        return find_value(text, param, args)
-    value = float(value)
-    if not 0 <= value <= 1:
+def resolve_values(values, param, args):
+    """0-1 values as given, or the ones for display texts (find_values: each text looked up once)"""
+    texts = [display_text(value) for value in values]
+    if any(text is None and not 0 <= float(value) <= 1 for value, text in zip(values, texts)):
         raise ValueError("A number value must be 0-1; give FL's display text (e.g. \"-6 dB\") otherwise")
-    return value
+    found = find_values([text for text in texts if text is not None], param, args)
+    return [float(value) if text is None else found[text] for value, text in zip(values, texts)]
 
 def set_plugin_param(param: str, value: float | str, channel: str = "", track: str = "", slot: int | None = None):
     """
@@ -878,7 +921,7 @@ def set_plugin_param(param: str, value: float | str, channel: str = "", track: s
     with a warning if it isn't the text asked for.
     """
     args = plugin_args(channel, track, slot)
-    target = resolve_value(value, param, args)
+    target = resolve_values([value], param, args)[0]
     read = lambda: fl_request("param_state", param=param, **args)
     before = read()
     fl_request("set_param", param=param, value=target, **args)
@@ -2031,12 +2074,7 @@ def record_automation(param: str, points: list[list], channel: str = "", track: 
     if track and slot is None:
         param = {"v": "volume", "vol": "volume", "p": "pan"}.get(param.lower(), param.lower())
     elif param != "mix":
-        found = {}  # each text is looked up once
-        for _, value in points:
-            key = str(value).strip()
-            if key not in found:
-                found[key] = resolve_value(value, param, args)
-        points = [[beat, found[str(value).strip()]] for beat, value in points]
+        points = [[beat, v] for (beat, _), v in zip(points, resolve_values([p[1] for p in points], param, args))]
     if not points:
         raise ValueError("Give at least one point")
     ask_before_sound(ok)
@@ -2407,11 +2445,10 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
     undo_start = fl_request("save_undo", name=UNDO_MARKER)
     try:
         target = insert_playlist_track(after, start_bar, undo_start, notes) if after else to
-        found = {}  # display text -> its 0-1 value (after the insert, which counts on being the marker's next entry)
+        # Display texts -> 0-1 values (after the insert, which counts on being the marker's next entry)
+        found = find_values([c[1] for c in clip if isinstance(c[1], str)], param, args)
         for c in clip:
             if isinstance(c[1], str):
-                if c[1] not in found:
-                    found[c[1]] = find_value(c[1], param, args)
                 c[1] = found[c[1]]
         with PlaylistMouse(target, start_bar, warnings=notes) as view:
             scale = window_dpi(view.form) / 96
