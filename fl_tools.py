@@ -3319,6 +3319,7 @@ def route_sidechain(s, d, routes, exits, warnings, done):
     if not view["visible"]:
         exits.callback(warn_if_fails, warnings, "Couldn't hide the mixer again", fl_request, "mixer_view", hide=True)
     form = mixer_form(view["src"])
+    time.sleep(0.4)  # FL glides to dst's strip (about 0.25 s)
     with uncovered(form, warnings) as clear:
         x, y = send_switch(form, clear, view, d)
         start = fl_request("undo_state")
