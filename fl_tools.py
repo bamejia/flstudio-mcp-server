@@ -23,7 +23,7 @@ from fl_bridge import (CC_TEMPO_LSB, CC_TEMPO_MSB, CC_TEMPO_REPLY_LSB, CC_TEMPO_
                        CC_TEMPO_REQUEST, FL_USER_DATA_DIR, INPUT_PORT_NAME, VK_CONTROL, VK_DOWN, VK_END,
                        VK_ESCAPE, VK_HOME, VK_L, VK_R, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP, FLStudioError,
                        ensure_listener, fl_in_front, fl_install_dir, child_windows, click, cursor_kept,
-                       fl_log, fl_main_window, fl_request, focus_kept, foreground_class, hover, fl_top_window,
+                       fl_log, fl_main_window, fl_request, focus_kept, focus_window, foreground_class, hover, fl_top_window,
                        require_fl_in_front, fl_forms, fl_top_windows, open_in_fl, permissions, press_keys,
                        require, run_export_notes,
                        save_permissions, drag, monitor_rect, screen_grab,
@@ -3087,10 +3087,17 @@ def restore_after_load(previous, channel, route_back):
             problems.append(f"Couldn't put back the selection or routing: {error}")
     return problems
 
+def activate_effect(index, slot):
+    """Focus a mixer effect's window through the API (opened if closed; FL must be in front);
+    request active_effect's reply. FL's main window comes first: while a detached window (the
+    mixer) has focus, FL doesn't focus an effect window that is already open."""
+    focus_window(fl_main_window()[0])
+    return fl_request("active_effect", track=index, slot=slot)
+
 def focus_effect(index, slot, consequence="nothing was replaced"):
     """Make a mixer effect the active one (its window focused, opened if closed): FL's browser
     loads into its slot. consequence: the error's end if its window doesn't get focus."""
-    effect = fl_request("active_effect", track=index, slot=slot)
+    effect = activate_effect(index, slot)
     time.sleep(0.3)
     if effect["active"] != [index, slot] or not fl_request("active_effect")["focused"].startswith(effect["name"]):
         raise FLStudioError(f"Couldn't focus the effect in mixer track {index}'s slot {slot}, so {consequence}.")
@@ -3173,6 +3180,7 @@ LIMITER = "Fruity Limiter"
 MIXER_STRIP = 45.6  # an insert strip's width (57 px at 125%)
 SEND_SWITCH_X = 0.53  # the send switch's middle across its strip, from the strip's left
 SEND_ROW_UP = 30  # the send switches' middle above the top of the mixer's scroll bar
+SEND_ROW_UP_NO_BAR = 41  # above the strips' bottom when every insert fits (no scroll bar)
 SEND_ROW_SEARCH = (0, 4, -4, 8, -8, 12, -12, 16, -16)  # px tried around that
 ROUTE_MENU = ("route", "route only", None, "sidechain", "sidechain only")  # None: a separator
 ROUTE_MENU_SIZE = (167.2, 2 * SNAP_MENU_EDGE + 4 * MENU_ROW_EXACT + SNAP_MENU_SEP)  # 209x101 px at 125%
@@ -3180,6 +3188,7 @@ ROUTE_MENU_SLACK = 4
 SIDECHAIN_HINT = "Sidechain input number"
 SIDECHAIN_SPOT = (258, 19)  # the selector's middle, left of and above its window's bottom right corner
 SIDECHAIN_AREA = (360, 40)  # searched (from that corner) when it isn't at the spot
+INPUT_MENU_EDGE = 3.2  # its menu's border above the first row and below the last (52 px for 2 rows at 125%)
 SELECTOR_HALF = (16, 10)  # around the selector's middle: its look is compared before and after
 DUCK_DEFAULTS = {"Comp threshold": "-24dB", "Comp ratio": "4:1", "Comp attack time": "1ms",
                  "Comp release time": "150ms"}  # for a Limiter the tool adds
@@ -3224,7 +3233,7 @@ def send_switch(form, clear, view, dst):
     left, top, right, bottom = max(panels, key=lambda r: r[2] - r[0]) if panels else (0, 0, 0, 0)  # the inserts'
     bars = [rect for cls, rect in shown if cls == "TQuickScrollBoxScroller"
             and rect[0] < right and rect[2] > left and top < rect[1] <= bottom]
-    if not bars:
+    if not panels:
         raise FLStudioError("Couldn't find the mixer's insert strips (its layout differs).")
     pitch, marker, seen = MIXER_STRIP * scale, f" send from {view['src']} to ", []
 
@@ -3233,7 +3242,7 @@ def send_switch(form, clear, view, dst):
         hint = hint_at(x, y, clear)
         seen.append(hint)
         return hint.split(marker, 1)[1] if marker in hint else None
-    row = min(bar[1] for bar in bars) - SEND_ROW_UP * scale
+    row = min(bar[1] for bar in bars) - SEND_ROW_UP * scale if bars else bottom - SEND_ROW_UP_NO_BAR * scale
     xs = [x for x in (left + (k + SEND_SWITCH_X) * pitch for k in range(3)) if x < right]
     spot = next(((x, row + dy * scale) for dy in SEND_ROW_SEARCH for x in xs
                  if target(x, row + dy * scale) is not None), None)
@@ -3320,7 +3329,7 @@ def route_sidechain(s, d, routes, exits, warnings, done):
         made = history_added(start)
         if not made:  # (None: the history can't tell)
             raise FLStudioError(f"FL didn't add {route}." if made == 0 else f"Couldn't confirm FL added {route}.")
-    done.update(steps=done["steps"] + 1, sure=True, route=True)
+    own_steps(done, 1, route=True)
     lost = set(routes) - {r["track"] for r in fl_request("get_mixer_track", track=s)["sends_to"]}
     if lost:  # the menu's "... only" item
         raise FLStudioError(f"Adding {route} removed {view['src']}'s other routes (to mixer track(s) "
@@ -3368,13 +3377,13 @@ def limiter_window(d, slot, caption, windows_at_start, exits, warnings):
     fresh = [hwnd for hwnd in before if hwnd not in windows_at_start]
     if len(fresh) == 1:
         form, after = fresh[0], before
-        active = fl_request("active_effect", track=d, slot=slot)["active"]
+        active = activate_effect(d, slot)["active"]
     else:
         if before and not close_effect_window(d, slot, caption, "its window couldn't be told from another "
                                                                 "window with its name"):
             raise FLStudioError("Couldn't close the Limiter's window to tell it from another window with its name.")
         before = caption_forms(caption)
-        active = fl_request("active_effect", track=d, slot=slot)["active"]
+        active = activate_effect(d, slot)["active"]
         after = wait_for(lambda: caption_forms(caption), lambda found: len(found) > len(before), 2.0)
         new = [hwnd for hwnd in after if hwnd not in before]
         form = new[0] if len(new) == 1 else None
@@ -3436,13 +3445,14 @@ def pick_input(form, clear, x, y, row_for, done):
         time.sleep(0.1)  # drawn
         left, top, right, bottom = window_rect(menus[0])
         scale = window_dpi(menus[0]) / 96
-        inside, row = bottom - top - LINK_MENU_PAD * scale, MENU_ROW_EXACT * scale
+        inside, row = bottom - top - 2 * INPUT_MENU_EDGE * scale, MENU_ROW_EXACT * scale
         rows = round(inside / row)
         if rows < 1 or abs(inside - rows * row) > rows + 1:
-            raise FLStudioError("Couldn't read the Limiter's SIDECHAIN menu (its rows differ).")
+            raise FLStudioError(f"Couldn't read the Limiter's SIDECHAIN menu ({right - left}x{bottom - top} px: "
+                                "its rows differ).")
         pick = row_for(rows - 1)
         done["sure"] = False  # (FL's undo steps for the input aren't known)
-        click((left + right) // 2, top + LINK_MENU_PAD * scale / 2 + (pick + 0.5) * row)
+        click((left + right) // 2, top + INPUT_MENU_EDGE * scale + (pick + 0.5) * row)
         if wait_for(popups, lambda p: not p, 1.0):
             raise FLStudioError("The Limiter's SIDECHAIN menu didn't close.")
     except BaseException:
@@ -3479,27 +3489,45 @@ def set_comp(values, track, slot, warnings):
     return comp
 
 UNCOUNTED = "FL's undo history can't be counted (full, or something was undone before)"
+UNCOUNTED_STEPS = 10  # undone at most beyond sidechain's own steps: comp_values' text lookups add some
 
-def undo_own(start, done, s, d):
+def own_steps(done, steps, **made):
+    """Note the undo steps sidechain just made (made: what they did). They dropped anything undone
+    before, so from here on FL's history can be counted if that was why it couldn't."""
+    done.update(made, steps=done["steps"] + steps, sure=True)
+    if done["start"]["position"]:
+        done.update(start=fl_request("undo_state"), before=done["steps"])
+
+def undo_own(done, s, d):
     """After an error, undo what sidechain added: counted from FL's history, else its own steps
-    when it knows them all (done; then checked through the API, and redone if they weren't its
-    own). FLStudioError if it couldn't."""
-    made = history_added(start)
+    when it knows them all, and on until the API shows the mixer as it was (redone if it never
+    does). done: start (undo_state when counting started), before (its steps up to then), steps,
+    sure (whether steps is all of them), route, added (slot) and channels (dst's) once made.
+    FLStudioError if it couldn't."""
+    made = history_added(done["start"])
     if made is not None:
-        if made:
-            move_history(made, undo=True)
+        if done["before"] + made:
+            move_history(done["before"] + made, undo=True)
         return
     if not done["sure"]:
         raise FLStudioError(f"{UNCOUNTED}: nothing undone. Check the mixer and undo the changes yourself.")
     if not done["steps"]:
         return
-    move_history(done["steps"], undo=True)
-    route_left = done.get("route") and s in [t for t, _ in fl_request("sends_into", track=d)]
-    added_left = done.get("added") is not None and any(
-        e["slot"] == done["added"] for e in fl_request("get_mixer_track", track=d)["effects"])
-    if route_left or added_left:
-        move_history(done["steps"], undo=False)
-        raise FLStudioError(f"{UNCOUNTED}, and undoing {done['steps']} step(s) didn't remove the changes, so they "
+
+    def left():
+        """Whether some of sidechain's changes are still there"""
+        return (done.get("route") and s in [t for t, _ in fl_request("sends_into", track=d)]
+                or done.get("added") is not None and (
+                    any(e["slot"] == done["added"] for e in fl_request("get_mixer_track", track=d)["effects"])
+                    or fl_request("channels_on", track=d) != done["channels"]))
+    undone = done["steps"]
+    move_history(undone, undo=True)
+    while left() and undone < done["steps"] + UNCOUNTED_STEPS:
+        move_history(1, undo=True)
+        undone += 1
+    if left():
+        move_history(undone, undo=False)
+        raise FLStudioError(f"{UNCOUNTED}, and undoing {undone} step(s) didn't remove the changes, so they "
                             "were redone: undo them yourself.")
 
 def sidechain(src: str, dst: str, slot: int | None = None, thr: str | None = None, ratio: str | None = None,
@@ -3542,18 +3570,17 @@ def sidechain(src: str, dst: str, slot: int | None = None, thr: str | None = Non
     given = {"Comp threshold": thr, "Comp ratio": ratio, "Comp attack time": att, "Comp release time": rel,
              "Comp knee": knee}
     names = {s: source["name"], d: target["name"]}
-    warnings, done = [], {"steps": 0, "sure": True}  # undo steps it knows it made, if it knows them all
-    start = fl_request("undo_state")
+    warnings, done = [], {"start": fl_request("undo_state"), "before": 0, "steps": 0, "sure": True}  # (undo_own)
     previous = fl_request("select")["mixer_track"]
     try:
         if added:
-            steps = 1 if fl_request("channels_on", track=d) else 3  # as add_effect's
+            channels = fl_request("channels_on", track=d)
             done["sure"] = False
             slot = add_effect(LIMITER, str(d))
             if isinstance(slot, dict):
                 warnings += slot["warnings"]
                 slot = slot["result"]
-            done.update(steps=steps, sure=True, added=slot)
+            own_steps(done, 1 if channels else 3, added=slot, channels=channels)  # as add_effect's
         values = comp_values(given, d, slot, added)
         with contextlib.ExitStack() as exits:
             exits.enter_context(fl_in_front(warnings))
@@ -3582,7 +3609,7 @@ def sidechain(src: str, dst: str, slot: int | None = None, thr: str | None = Non
     except BaseException as error:
         notes, undo_failed = [], False
         try:
-            undo_own(start, done, s, d)
+            undo_own(done, s, d)
         except FLStudioError as undo_error:
             notes.append(f"Then couldn't undo its changes: {undo_error}")
             undo_failed = True
