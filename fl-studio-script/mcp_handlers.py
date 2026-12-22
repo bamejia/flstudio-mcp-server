@@ -253,9 +253,10 @@ def req_restore_selection(pattern, channel):
 MIXER_SLOTS = 10  # effect slots per mixer track
 
 def last_mixer_track():
-    """Index of the last insert track. TN_LastIns said 500 in a project with tracks 0-19
-    (trackCount() 20), and trackCount() may also count a special 'current' track."""
-    return min(mixer.getTrackInfo(getattr(midi, "TN_LastIns", 2)), mixer.trackCount() - 1)
+    """Index of the last insert track. TN_LastIns says 500 in a project with 18 inserts;
+    trackCount() (20 there) counts Master and, last, FL's hidden 'current' track, which has an
+    insert's name but no strip."""
+    return min(mixer.getTrackInfo(getattr(midi, "TN_LastIns", 2)), mixer.trackCount() - 2)
 
 def find_mixer_track(track):
     """Mixer track index from a number (0 = Master) or a name or its start (case-insensitive)"""
