@@ -248,6 +248,14 @@ def compact_note(n, ppq):
             note[key] = round(value, 3) if isinstance(value, float) else value
     return note
 
+def note_order(note):
+    return note["start"], note["note"]
+
+def grid_steps(notes):
+    """The steps FL's step grid marks for these notes (as get_notes): where each one starts, except
+    muted notes, which the grid leaves out"""
+    return {int(n["start"] * 4) for n in notes if not n.get("muted")}
+
 def read_notes(channel, pattern=None, new_notes=None, removed_notes=None):
     """Export one channel's piano roll notes in a pattern (channel: name or global index),
     after removing removed_notes ({note, start}) and adding new_notes ({note, start,
@@ -294,31 +302,82 @@ def read_notes(channel, pattern=None, new_notes=None, removed_notes=None):
     finally:
         fl_request("restore_selection", **prep["restore"])
     ppq = state["ppq"]
-    notes = sorted((compact_note(n, ppq) for n in state["notes"]), key=lambda n: (n["start"], n["note"]))
+    notes = sorted((compact_note(n, ppq) for n in state["notes"]), key=note_order)
     removed = state.get("removed", 0)
     if removed_notes and removed < len(removed_notes):
         warnings.append(f"Only {removed} of {len(removed_notes)} notes were found and removed "
                         "(matched by note number and start).")
-    # FL's step grid marks the step each note starts on; a mismatch suggests the wrong piano
-    # roll was read. The grid was read before any edits, so expect the added notes' steps too;
-    # a removed note may empty its step, so with removals the notes only have to fit in the grid.
-    note_steps = sorted({n["time_ticks"] * 4 // ppq for n in state["notes"]})
-    expected_steps = sorted(set(prep["steps_on"]) | {int(n["start"] * 4) for n in new_notes or []})
+    # Notes that don't fit FL's step grid suggest the wrong piano roll was read. The grid was
+    # read before any edits, so expect the added notes' steps too; a removed note may empty its
+    # step, so with removals the notes only have to fit in the grid.
+    note_steps = sorted(grid_steps(notes))
+    expected_steps = sorted(set(prep["steps_on"]) | grid_steps(new_notes or []))
     if (not set(note_steps) <= set(expected_steps)) if removed_notes else note_steps != expected_steps:
         warnings.append(f"{prep['channel_name']}: note start steps {note_steps} don't match the step grid "
                         f"{expected_steps}; the export may come from a different piano roll.")
     return {"notes": notes, "removed": removed, "warnings": warnings, "ppq": ppq}
+
+def unchanged_song():
+    """The open project as its file has it (flp.Project); None if FL has newer changes, no file
+    fits (its steps in the active pattern must be FL's too) or its notes can't be read"""
+    if fl_request("unsaved"):
+        return None
+    try:
+        song = flp.read(find_open_song()[0])
+    except (FLStudioError, ValueError):
+        return None
+    if not song.notes_known():
+        return None
+    active = fl_request("get_pattern", pattern="", fields=["steps"])[0]
+    saved = song_notes(song, active["pattern"])
+    fits = all(ch["steps_on"] == saved_steps(saved.pop(ch["index"], []), active) for ch in active["channels"])
+    # FL leaves out channels without steps
+    return song if fits and not any(saved_steps(notes, active) for notes in saved.values()) else None
+
+def song_notes(project, pattern):
+    """{channel index: notes as get_notes} of a pattern (its number) in a saved project; {} without one"""
+    found = {}
+    for note in project.pattern_notes(pattern) if project else ():
+        found.setdefault(note.channel, []).append(compact_note(note._asdict(), project.ppq))
+    return {channel: sorted(notes, key=note_order) for channel, notes in sorted(found.items())}
+
+def saved_steps(notes, pattern):
+    """The steps FL shows for a channel's notes in a pattern (FL's data of it)"""
+    return sorted(s for s in grid_steps(notes) if s < pattern["length_beats"] * 4)
+
+def read_patterns(command, fields, **target):
+    """(FL's data of the patterns, warnings) from its get_pattern or get_all_patterns, with each channel's
+    notes if asked for. An unchanged project's steps and notes come from its file: to show FL's
+    script a pattern's steps, the pattern has to become the active one, which marks the project
+    as changed."""
+    groups, warnings = fl_groups(fields), []
+    song = unchanged_song() if "steps" in groups else None
+    if song:
+        groups = [g for g in groups if g != "steps"] or ["name"]  # no groups: FL would leave out the channels
+    data = fl_request(command, fields=groups, **target)
+    for pattern in data:
+        saved = song_notes(song, pattern["pattern"])
+        for ch in pattern["channels"]:
+            if song:
+                ch["notes"] = saved.get(ch["index"], [])
+                ch["steps_on"] = saved_steps(ch["notes"], pattern)
+            elif "notes" in fields:
+                ch["notes"] = []
+                # A channel with only muted notes has no steps: look if it's the one asked for
+                if ch["steps_on"] or target.get("channel"):
+                    read = read_notes(ch["index"], pattern["pattern"])
+                    ch["notes"] = read["notes"]
+                    warnings.extend(read["warnings"])
+    return data, warnings
 
 def with_warnings(result, warnings):
     """Attach warnings only when there are any"""
     return {"result": result, "warnings": warnings} if warnings else result
 
 def shape_patterns(data, fields, single_channel):
-    """Shape FL's get_pattern / get_all_patterns data: {pattern: {channel: picked fields}}
-    (or just the picked fields for a single channel), reading notes if asked for;
-    for ["instruments"], {pattern: [names of the channels used in it]}; for ["pattern_color"],
-    {pattern: "#RRGGBB"}"""
-    warnings = []
+    """Shape read_patterns' data: {pattern: {channel: picked fields}} (or just the picked fields
+    for a single channel); for ["instruments"], {pattern: [names of the channels used in it]};
+    for ["pattern_color"], {pattern: "#RRGGBB"}"""
     content_only = set(fields) <= {"steps", "notes"}
     shaped = {}
     for pattern, pattern_label in zip(data, labels(data, "name", "pattern")):
@@ -327,7 +386,7 @@ def shape_patterns(data, fields, single_channel):
             continue
         channel_labels = labels(pattern["channels"], "name", "index")
         if fields == ["instruments"]:
-            # The step grid marks every note start, so a channel with notes has steps too
+            # The step grid marks where notes start, so a channel with notes that aren't muted has steps
             shaped[pattern_label] = [label for ch, label in zip(pattern["channels"], channel_labels)
                                      if ch["steps_on"]]
             continue
@@ -336,16 +395,11 @@ def shape_patterns(data, fields, single_channel):
             ch["steps"] = ch.pop("steps_on", None)
             if "color" in ch:
                 ch["color"] = hex_color(ch["color"])
-            if "notes" in fields:
-                # The step grid marks every note start, so channels without steps have no notes
-                read = read_notes(ch["index"], pattern["pattern"]) if ch["steps"] else {"notes": [], "warnings": []}
-                ch["notes"] = read["notes"]
-                warnings.extend(read["warnings"])
             if content_only and not single_channel and not any(ch[f] for f in fields):
                 continue
             channels[channel_label] = pick(ch, fields)
         shaped[pattern_label] = next(iter(channels.values()), None) if single_channel else channels
-    return shaped, warnings
+    return shaped
 
 def get_pattern_names():
     """Names of the non-empty patterns."""
@@ -378,30 +432,29 @@ def get_pattern(pattern: str, channel: str = "", fields: list[str] | None = None
     """
     Per-channel data of a pattern: {channel: value}.
     pattern: number, or name or its start. channel: only this one (as get_channel); empty = all.
-    fields: get_channel's, plus steps(s: on-steps as 16ths from 0) and notes(n: as get_notes;
-      slow, FL comes to the front); or alone: instruments(i): names of the channels used, or
-      pattern_color(pcol): the pattern's "#RRGGBB". Default: info, mixer, steps.
+    fields: get_channel's, plus steps(s: on-steps as 16ths from 0) and notes(n: as get_notes; with
+      unsaved changes slow, FL comes to the front); or alone: instruments(i): names of the channels
+      used, or pattern_color(pcol): the pattern's "#RRGGBB". Default: info, mixer, steps.
     One field gives bare values; with channel, just its value. Only steps/notes skips empty
     channels. Patterns sharing a name are keyed by pattern.
     """
     fields = pattern_fields(fields, ("info", "mixer", "steps"))
-    data = fl_request("get_pattern", pattern=pattern, channel=channel or None, fields=fl_groups(fields))
-    shaped, warnings = shape_patterns(data, fields, single_channel=bool(channel))
+    data, warnings = read_patterns("get_pattern", fields, pattern=pattern, channel=channel or None)
+    shaped = shape_patterns(data, fields, single_channel=bool(channel))
     return with_warnings(shaped if len(shaped) > 1 else next(iter(shaped.values())), warnings)
 
 def get_all_patterns(fields: list[str] | None = None):
     """
     Every non-empty pattern's data: {pattern: {channel: value}}.
     fields: as get_pattern. Default ["s"] (steps); ["i"] gives {pattern: [channel names]},
-    ["pcol"] {pattern: "#RRGGBB"}; notes(n) reads every piano roll (slow). For channel
-    settings use get_channel.
+    ["pcol"] {pattern: "#RRGGBB"}; notes(n) with unsaved changes reads every piano roll (slow).
+    For channel settings use get_channel.
     """
     fields = pattern_fields(fields, ("steps",))
-    data = fl_request("get_all_patterns", timeout=60.0, fields=fl_groups(fields))
-    shaped, warnings = shape_patterns(data, fields, single_channel=False)
-    return with_warnings(shaped, warnings)
+    data, warnings = read_patterns("get_all_patterns", fields, timeout=60.0)
+    return with_warnings(shape_patterns(data, fields, single_channel=False), warnings)
 
-def get_notes(channel: str, pattern: str = "", out: str = ""):
+def get_notes(channel: str = "", pattern: str = "", out: str = "", file: str = ""):
     """
     Piano roll notes of a channel in a pattern: [{note, start, length}]; note = MIDI number
     (60 = C5 in FL), start/length in beats from the pattern start; velocity (0-127, default
@@ -409,17 +462,39 @@ def get_notes(channel: str, pattern: str = "", out: str = ""):
     channel: name or its start, or channel rack index. pattern: number, or name or its
     start; empty = active pattern.
     out: absolute path: write the notes there as JSON instead and return {notes: count, file}.
-    FL comes to the front briefly; ExportNotes must be FL's last-run piano roll script.
+    file: another song (as get_playlist): its saved notes; pattern needed, no channel = all:
+    {channel: notes}.
+    Read in the background from the song's file. Only with unsaved changes FL comes to the front
+    briefly, and ExportNotes must be FL's last-run piano roll script.
     """
-    read = read_notes(channel, pattern or None)
-    if not out:
-        return with_warnings(read["notes"], read["warnings"])
     path = Path(out)
-    if not path.is_absolute():
+    if out and not path.is_absolute():
         raise ValueError(f"out must be an absolute path, got {out!r}")
+    if file:
+        notes, warnings = file_notes(file, channel, pattern), []
+    elif channel:
+        data, warnings = read_patterns("get_pattern", ["notes"], pattern=pattern, channel=channel)
+        notes = data[0]["channels"][0]["notes"]
+    else:
+        raise ValueError('Give a channel; get_pattern with fields ["n"] reads all of them.')
+    if not out:
+        return with_warnings(notes, warnings)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(read["notes"], separators=(",", ":")), encoding="utf-8")
-    return with_warnings({"notes": len(read["notes"]), "file": str(path)}, read["warnings"])
+    path.write_text(json.dumps(notes, separators=(",", ":")), encoding="utf-8")
+    count = sum(map(len, notes.values())) if isinstance(notes, dict) else len(notes)
+    return with_warnings({"notes": count, "file": str(path)}, warnings)
+
+def file_notes(file, channel, pattern):
+    """A saved song's notes in a pattern: a channel's, or without one {channel: notes}"""
+    song = flp.read(find_song(file))
+    patterns = {n: song.patterns.get(n) or f"Pattern {n}" for n in sorted(song.patterns.keys() | song.notes.keys())}
+    if not pattern:
+        raise ValueError(f"Give one of its patterns: {patterns}")
+    notes = song_notes(song, numbered(pattern, patterns, "pattern"))
+    if channel:
+        return notes.get(numbered(channel, song.channels, "channel"), [])
+    names = [{"index": c, "name": song.channels.get(c) or f"Channel {c}"} for c in notes]
+    return dict(zip(labels(names, "name", "index"), notes.values()))
 
 NOTE_KEYS = ("note", "start", "length", "velocity")
 NOTE_KEY_ALIASES = {"n": "note", "s": "start", "l": "length", "len": "length", "v": "velocity", "vel": "velocity"}
@@ -1856,11 +1931,11 @@ def bar_range(bars):
 
 def numbered(query, names, kind):
     """The number a number, exact name or name start picks from {number: name}"""
-    if query.strip().isdigit():
-        if int(query) not in names:
-            raise ValueError(f"{kind.capitalize()} {query} doesn't exist (1-{max(names)}).")
+    if query.strip().isdigit() and int(query) in names:
         return int(query)
     matches = match_names(query, names)
+    if not matches and query.strip().isdigit():
+        raise ValueError(f"{kind.capitalize()} {query} doesn't exist ({min(names)}-{max(names)}).")
     if len(matches) != 1:
         shown = {i: names[i] for i in matches} or {i: n for i, n in names.items() if n != f"Track {i}"}
         raise ValueError(f"{'Several' if matches else 'No'} {kind}s match {query!r}: {shown}")
