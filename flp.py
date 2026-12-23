@@ -1,6 +1,6 @@
 """
 Reads saved FL Studio projects (.flp); FL Studio isn't needed. FL's scripting API can't list
-the playlist's clips, the file holds them all.
+the playlist's clips or the piano roll's notes, the file holds them all.
 
 A project is two chunks: FLhd (format, channel count, ticks per beat) and FLdt, a list of
 events, each an id byte and a value. The id gives the value's size: below 64 one byte, below
@@ -24,11 +24,14 @@ NEW_CHANNEL, NEW_PATTERN, NEW_ARRANGEMENT = 64, 65, 99
 CURRENT_ARRANGEMENT = 100
 MARKER = 148  # its place in ticks, its type in the top byte
 THREE_BYTES = 172  # FL 25.2's own, the one id that breaks the size rule
-PATTERN_NAME, SAMPLE, VERSION, CHANNEL_NAME, MARKER_NAME = 193, 196, 199, 203, 205  # 203 also names mixer effects, later on
-CLIPS, TRACK, TRACK_NAME, ARRANGEMENT_NAME = 233, 238, 239, 241
+PATTERN_NAME, SAMPLE, VERSION, MARKER_NAME = 193, 196, 199, 205
+PLUGIN, CHANNEL_NAME = 201, 203  # also a mixer effect's, later on
+PLUGIN_DATA = 213
+NOTES, CLIPS, TRACK, TRACK_NAME, ARRANGEMENT_NAME = 224, 233, 238, 239, 241
 
 SIGNATURE_MARKER = 8  # marker type: the time signature changes here
 AUTOMATION_CHANNEL = 5  # channel type
+WRAPPER, WRAPPED_NAME = "Fruity Wrapper", 54  # the plugin that holds other makers' plugins, their name's id in its data
 PLAYLIST_TRACKS = 500
 
 # A clip: place, PATTERN_BASE, its channel or PATTERN_BASE + its pattern, length, 499 - track
@@ -38,6 +41,12 @@ CLIP_SIZES = (80, 60, 32)  # FL 25, FL 21-24, FL 20
 PATTERN_BASE = 20480
 CLIP_MUTED = 0x2000
 OFF_THE_SONG = 0x7FFFFF80  # FL parks some clips here, 5 million bars in
+
+# A note: place, flags, channel, length, number, group, pitch offset + 120, 1 unknown byte, release,
+# color + more flags, pan, velocity, filter cutoff and resonance
+NOTE = struct.Struct("<IHHIHHBxBBBBBB")
+NOTE_SLIDE = 8  # in the first flags
+NOTE_COLOR, NOTE_PORTA, NOTE_MUTED = 15, 16, 32  # in the color byte
 
 
 class Clip(NamedTuple):
@@ -49,6 +58,24 @@ class Clip(NamedTuple):
     number: int  # of its pattern or channel
     muted: bool
     offset: float
+
+
+class Note(NamedTuple):
+    """The names and values of FL's piano roll scripts, as ExportNotes.pyscript writes them"""
+    channel: int
+    number: int
+    time_ticks: int
+    length_ticks: int
+    velocity: float
+    pan: float
+    release: float
+    fcut: float
+    fres: float
+    pitchofs: int
+    color: int
+    slide: bool
+    porta: bool
+    muted: bool
 
 
 @dataclass
@@ -75,9 +102,21 @@ class Project:
     beats: int = 4  # the time signature at the song start
     unit: int = 4
     patterns: dict[int, str] = field(default_factory=dict)  # names; only patterns with a name of their own
+    notes: dict[int, bytes] = field(default_factory=dict)  # by pattern, for pattern_notes
     channels: dict[int, str] = field(default_factory=dict)
     arrangements: list[Arrangement] = field(default_factory=list)
     current: int = 0  # index of the arrangement that was open
+
+    def pattern_notes(self, pattern):
+        """The Notes of all channels in a pattern (its number)"""
+        value = self.notes.get(pattern, b"")
+        if len(value) % NOTE.size:
+            raise ValueError("The notes are in a format this tool doesn't know.")
+        return [Note(channel, number, start, length, velocity / 128, pan / 128, release / 128, fcut / 255, fres / 255,
+                     pitch - 120, more & NOTE_COLOR, bool(flags & NOTE_SLIDE), bool(more & NOTE_PORTA),
+                     bool(more & NOTE_MUTED))
+                for start, flags, channel, length, number, _, pitch, release, more, pan, velocity, fcut, fres
+                in NOTE.iter_unpack(value)]
 
     def signatures(self, arrangement):
         """The time signatures as [(first tick, its bar, beats, unit)]; a change starts a new bar"""
@@ -139,6 +178,17 @@ def read_clips(value, ppq, channel_types):
                           round(offset, 3) if offset > 0 else 0))  # "from the start" is 0, -1 or not a number
     return clips
 
+def wrapped_plugin(value):
+    """The plugin's name in the wrapper's PLUGIN_DATA: a number, then fields (id, size, value)"""
+    at = 4
+    while at + 12 <= len(value):
+        number, size = struct.unpack_from("<IQ", value, at)
+        at += 12
+        if number == WRAPPED_NAME:
+            return value[at:at + size].decode("utf-8", "replace")
+        at += size
+    return ""
+
 def read(path):
     """The Project saved in a .flp file. ValueError if it can't be read."""
     try:
@@ -155,7 +205,7 @@ def parse(data):
     if len(data) < first_event + struct.unpack_from("<I", data, first_event - 4)[0]:
         raise ValueError("it isn't complete (FL may still be saving it)")
     project = Project(ppq)
-    pattern = channel = arrangement = marker = None
+    pattern = channel = plugin = arrangement = marker = None
     channel_types = {}
     for event, value in events(data, first_event):
         if event == VERSION:
@@ -168,6 +218,8 @@ def parse(data):
             pattern = value
         elif event == PATTERN_NAME:
             project.patterns[pattern] = text(value)
+        elif event == NOTES:
+            project.notes[pattern] = value
         elif event == NEW_CHANNEL:
             channel = value
             project.channels[channel] = ""
@@ -188,6 +240,10 @@ def parse(data):
                 project.channels[channel] = text(value)
             elif event == SAMPLE and not project.channels[channel]:  # FL shows the file's name then
                 project.channels[channel] = PureWindowsPath(text(value)).stem
+            elif event == PLUGIN:
+                plugin = text(value)
+            elif event == PLUGIN_DATA and plugin == WRAPPER and not project.channels[channel]:  # and the plugin's
+                project.channels[channel] = wrapped_plugin(value)
         elif event == ARRANGEMENT_NAME:
             arrangement.name = text(value)
         elif event == CLIPS:

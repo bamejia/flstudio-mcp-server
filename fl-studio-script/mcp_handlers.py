@@ -83,8 +83,11 @@ def no_match(kind, query, names, matches):
                       + (f" (+{len(names) - 10} more)" if len(names) > 10 else ""))
 
 def find_patterns(pattern):
-    """Pattern numbers matching a pattern number, or a name or its start (case-insensitive).
-    Several patterns may share a name, but a start must not fit different names."""
+    """Pattern numbers matching a pattern number, or a name or its start (case-insensitive);
+    without one, the active pattern. Several patterns may share a name, but a start must not
+    fit different names."""
+    if pattern in (None, ""):
+        return [patterns.patternNumber()]
     used = used_patterns()
     if isinstance(pattern, int) or str(pattern).strip().isdigit():
         number = int(pattern)
@@ -205,7 +208,7 @@ def req_prepare_piano_roll(channel, pattern=None):
     the right channel was exported) and the selection to restore afterwards.
     """
     c = find_channel(channel)
-    p = find_patterns(pattern)[0] if pattern not in (None, "") else patterns.patternNumber()
+    p = find_patterns(pattern)[0]
     restore = {"pattern": patterns.patternNumber(), "channel": channels.selectedChannel(False, 0, True)}
     if p != patterns.patternNumber():
         patterns.jumpToPattern(p)
