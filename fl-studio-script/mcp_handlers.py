@@ -200,12 +200,20 @@ def req_get_plugin_params(channel=None, name_filter="", limit=200, track=None, s
     return {"plugin": plugins.getPluginName(plugin[0], plugin[1], False, plugin[2]),
             "param_count": count, "returned": len(params), "params": params}
 
+def req_step_notes(channel):
+    """What a channel's piano roll must hold in the active pattern: the pattern's length in
+    steps, and for each step where notes start (muted ones don't count) [step, MIDI number
+    of a note sounding there]"""
+    step_count = pattern_steps(patterns.patternNumber())
+    return {"steps": step_count, "notes": [[s, channels.getCurrentStepParam(channel, s, midi.pPitch, True)]
+                                           for s in range(step_count) if channels.getGridBit(channel, s, True)]}
+
 def req_prepare_piano_roll(channel, pattern=None):
     """
     Select the pattern and channel whose notes the server is about to export.
-    The piano roll itself is opened later by focus_piano_roll, once FL Studio is
-    in front. Returns the channel's step positions (the server's cross-check that
-    the right channel was exported) and the selection to restore afterwards.
+    The piano roll itself is opened later by piano_roll_step, once FL Studio is
+    in front. Returns what the channel's piano roll must hold (ExportNotes checks it)
+    and the selection to restore afterwards.
     """
     c = find_channel(channel)
     p = find_patterns(pattern)[0]
@@ -213,33 +221,26 @@ def req_prepare_piano_roll(channel, pattern=None):
     if p != patterns.patternNumber():
         patterns.jumpToPattern(p)
     channels.selectOneChannel(c, True)
-    step_count = pattern_steps(p)
     return {"pattern": p, "pattern_name": patterns.getPatternName(p), "channel": c,
-            "channel_name": channels.getChannelName(c, True),
-            "steps_on": [s for s in range(step_count) if channels.getGridBit(c, s, True)],
+            "channel_name": channels.getChannelName(c, True), "expect": req_step_notes(c),
             "restore": restore}
 
-def req_piano_roll_step(action):
+def req_piano_roll_step(action, channel=None):
     """
-    One step of opening the selected channel's piano roll, driven by the server
-    once FL Studio is in front. showWindow alone keeps whatever channel the piano
-    roll last showed; closing it and reopening it with F7 (FPT_F7) switches it to
-    the selected channel. FL applies window changes only after a request returns,
-    so the server sends each step separately and checks the state in between.
-      "show"  - open the piano roll (as it is)
-      "hide"  - close it
-      "f7"    - toggle it like the F7 key (reopens it on the selected channel)
+    One step of opening a channel's piano roll, driven by the server once FL Studio
+    is in front. FL applies window changes only after a request returns, so the
+    server sends each step separately and checks the state in between.
+      "hide"  - close the piano roll
+      "open"  - open it on the channel (closes it instead if it's open on that channel)
       "focus" - make it FL's focused window
       "state" - change nothing
     Returns whether it's open and the focused window caption (FL's piano roll
     caption is just "Piano roll -", without the channel name).
     """
-    if action == "show":
-        ui.showWindow(midi.widPianoRoll)
-    elif action == "hide":
+    if action == "hide":
         ui.hideWindow(midi.widPianoRoll)
-    elif action == "f7":
-        transport.globalTransport(midi.FPT_F7, 1)
+    elif action == "open":
+        ui.openEventEditor(channels.getRecEventId(channel, True) + midi.REC_Chan_PianoRoll, midi.EE_PR)
     elif action == "focus":
         ui.setFocused(midi.widPianoRoll)
     elif action != "state":
@@ -1060,6 +1061,7 @@ REQUEST_HANDLERS = {
     "sends_into": req_sends_into,
     "mixer_view": req_mixer_view,
     "get_channel": req_get_channel,
+    "step_notes": req_step_notes,
     "prepare_piano_roll": req_prepare_piano_roll,
     "piano_roll_step": req_piano_roll_step,
     "restore_selection": req_restore_selection,
