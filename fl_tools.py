@@ -28,7 +28,7 @@ from fl_bridge import (CC_TEMPO_LSB, CC_TEMPO_MSB, CC_TEMPO_REPLY_LSB, CC_TEMPO_
                        require, run_export_notes,
                        save_permissions, drag, monitor_rect, screen_grab,
                        screen_colors, send, tempo_replies, type_text, uncovered, window_dpi, window_rect,
-                       window_title, mouse_parked, fl_is_in_front, ask_before_sound)
+                       window_title, mouse_parked, fl_is_in_front, ask_before_sound, stop_if_asked)
 
 
 def list_midi_ports():
@@ -2793,6 +2793,7 @@ def wait_for(read, done, timeout):
     to answer for a moment (loading a plugin), so request errors are retried until timeout."""
     deadline = time.time() + timeout
     while True:
+        stop_if_asked()
         try:
             value = read()
             if done(value) or time.time() > deadline:
@@ -3524,6 +3525,8 @@ def undo_own(done, s, d):
         if done["before"] + made:
             move_history(done["before"] + made, undo=True)
         return
+    if done["start"]["position"] and fl_request("undo_state") == done["start"]:
+        return  # nothing was added: that would have moved the position to 0
     if not done["sure"]:
         raise FLStudioError(f"{UNCOUNTED}: nothing undone. Check the mixer and undo the changes yourself.")
     if not done["steps"]:
