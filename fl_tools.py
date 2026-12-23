@@ -3276,7 +3276,21 @@ def send_switch(form, clear, view, dst):
     x = middle + found[0] * pitch
     if target(x, y) != view["dst"]:
         raise FLStudioError(f"{view['dst']}'s send switch moved in the mixer while it was read.")
+    if "Cannot send" in seen[-1]:
+        raise FLStudioError(f"FL can't send {view['src']} to {view['dst']}; nothing changed.")
     return x, y
+
+def feeds(d, s):
+    """Whether mixer track d's sends reach s, directly or through others (FL won't send s back
+    into d then: a feedback loop)"""
+    seen, todo = {s}, [s]
+    while todo:
+        senders = {t for t, _ in fl_request("sends_into", track=todo.pop())} - seen
+        if d in senders:
+            return True
+        seen |= senders
+        todo += senders
+    return False
 
 def pick_sidechain_route(x, y, done):
     """Right-click a send switch and choose Sidechain to this track, checked by the menu's size
@@ -3571,6 +3585,11 @@ def sidechain(src: str, dst: str, slot: int | None = None, thr: str | None = Non
     given = {"Comp threshold": thr, "Comp ratio": ratio, "Comp attack time": att, "Comp release time": rel,
              "Comp knee": knee}
     names = {s: source["name"], d: target["name"]}
+    routes = [route["track"] for route in source["sends_to"]]
+    new_route = d not in routes
+    if new_route and feeds(d, s):
+        raise ValueError(f"{names[d]} already sends into {names[s]} (maybe through other tracks), so FL can't send "
+                         f"{names[s]} to it: a feedback loop.")
     warnings, done = [], {"start": fl_request("undo_state"), "before": 0, "steps": 0, "sure": True}  # (undo_own)
     previous = fl_request("select")["mixer_track"]
     try:
@@ -3588,8 +3607,6 @@ def sidechain(src: str, dst: str, slot: int | None = None, thr: str | None = Non
             exits.enter_context(cursor_kept())
             exits.callback(warn_if_fails, warnings, f"Couldn't make mixer track {previous} the current one again",
                            fl_request, "select", mixer_track=previous)
-            routes = [route["track"] for route in source["sends_to"]]
-            new_route = d not in routes
             shown = route_sidechain(s, d, routes, exits, warnings, done) if new_route else True
             if not shown and input is None:
                 raise FLStudioError(f"FL's API doesn't show the sidechain route from {names[s]} to {names[d]}, so the "
