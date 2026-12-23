@@ -19,6 +19,7 @@ from pathlib import Path
 import mido
 from mido import Message
 
+import flp
 from fl_bridge import (CC_TEMPO_LSB, CC_TEMPO_MSB, CC_TEMPO_REPLY_LSB, CC_TEMPO_REPLY_MSB,
                        CC_TEMPO_REQUEST, FL_USER_DATA_DIR, INPUT_PORT_NAME, VK_CONTROL, VK_DOWN, VK_END,
                        VK_ESCAPE, VK_HOME, VK_L, VK_R, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP, FLStudioError,
@@ -565,13 +566,17 @@ def redo(steps: int = 1):
     """Redo undone FL actions (steps). Returns FL's "position/length"."""
     return move_history(steps, undo=False)
 
+def open_song():
+    """The open project's file name, from FL's window title (no API tells it); "" before its first save"""
+    return window_title(fl_main_window()[0]).rpartition(" - FL Studio")[0]
+
 def save(ok: bool = False):
     """
     Save the open project over its own file (as Ctrl+S), in the background. Returns the file's name.
     ok: true only once the user said to save over this file; else it refuses a file without
     "claude" in its name.
     """
-    file = window_title(fl_main_window()[0]).rpartition(" - FL Studio")[0]  # no API tells it
+    file = open_song()
     if not file:
         raise FLStudioError("This project has no file yet, so FL would ask for a name: the user saves it once first.")
     if not ok and "claude" not in file.lower():
@@ -1772,6 +1777,184 @@ def delete_clip(bar: float, track: str):
         if view.clip_at(x, y) == clip:
             raise FLStudioError("The clip is still there after the right-click.")
     return with_warnings(clip_text(clip, view.ppq, view.ppb), view.warnings)
+
+# No API lists the playlist's clips or tells where the open project's file is: get_playlist finds
+# the file by its name in these folders and reads the clips from it.
+PROJECT_FOLDERS = [FL_USER_DATA_DIR / "Projects"]
+if os.environ.get("OneDrive"):
+    PROJECT_FOLDERS.append(Path(os.environ["OneDrive"]) / "Documents" / "Image-Line" / "FL Studio" / "Projects")
+
+def song_files(name):
+    """The saved projects with this name, else those starting with it (case-insensitive). FL's
+    backups only count if nothing else fits."""
+    query = name.lower().removesuffix(".flp")
+    files = [f for folder in PROJECT_FOLDERS for f in folder.rglob("*.flp")]
+    songs = [f for f in files if "Backup" not in f.parts]
+    for group in (songs, files):
+        found = [f for f in group if f.stem.lower() == query] or [f for f in group if f.stem.lower().startswith(query)]
+        if found:
+            return found
+    return []
+
+def one_song(songs, name):
+    """The only one of songs (paths); else an error that says what to do"""
+    if len(songs) == 1:
+        return songs[0]
+    if not songs:
+        raise ValueError(f"No saved project {name!r} in {' or '.join(map(str, PROJECT_FOLDERS))}. "
+                         "Give the .flp's absolute path as file.")
+    newest = sorted(songs, key=lambda f: f.stat().st_mtime, reverse=True)[:10]
+    raise ValueError(f"{len(songs)} saved projects fit {name!r}. Give one's absolute path as file: "
+                     + ", ".join(map(str, newest)))
+
+def find_song(file):
+    """The .flp file that a path or a name means"""
+    if Path(file).is_absolute():
+        if not Path(file).is_file():
+            raise ValueError(f"There's no file {file}")
+        return Path(file)
+    return one_song(song_files(file), file)
+
+def find_open_song():
+    """(the open project's .flp file, warnings). Several folders can hold a file with its name:
+    the right one has the channels FL shows."""
+    name = open_song()
+    if not name:
+        raise FLStudioError("This project has no file yet: the user saves it once first.")
+    files = [f for f in song_files(name) if f.name.lower() == name.lower()]
+    channels = [c["name"].strip() for c in fl_request("get_channel_names")]
+    unsaved = fl_request("unsaved")
+
+    def fits(file):
+        saved = list(flp.read(file).channels.values())
+        return len(saved) == len(channels) and all(s in ("", c) for s, c in zip(saved, channels))  # "": no name saved
+
+    same = [f for f in files if fits(f)]
+    if files and not same and not unsaved:  # with unsaved changes, the channels may be what changed
+        raise FLStudioError(f"The open song is another {name!r} than {', '.join(map(str, files))}: the channels "
+                            "differ. Give its absolute path as file.")
+    song = one_song(same or files, name)
+    if not unsaved:
+        return song, []
+    return song, [f"The song has changes since its last save ({saved_at(song)}); they're missing here."]
+
+def saved_at(file):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(file.stat().st_mtime))
+
+BAR_RANGE = re.compile(r"\s*(\d+(?:\.\d+)?)\s*(?:-\s*(\d+(?:\.\d+)?)\s*)?")
+
+def bar_range(bars):
+    """(first bar, end) of "25-41", or of one bar "25"; everything if empty"""
+    if not bars.strip():
+        return 0, math.inf
+    match = BAR_RANGE.fullmatch(bars)
+    first = float(match[1]) if match else 0
+    end = float(match[2]) if match and match[2] else first + 1
+    if not 1 <= first < end:
+        raise ValueError(f'bars: "25-41" (from bar 25 up to bar 41) or one bar "25", not {bars!r}')
+    return first, end
+
+def numbered(query, names, kind):
+    """The number a number, exact name or name start picks from {number: name}"""
+    if query.strip().isdigit():
+        if int(query) not in names:
+            raise ValueError(f"{kind.capitalize()} {query} doesn't exist (1-{max(names)}).")
+        return int(query)
+    matches = match_names(query, names)
+    if len(matches) != 1:
+        shown = {i: names[i] for i in matches} or {i: n for i, n in names.items() if n != f"Track {i}"}
+        raise ValueError(f"{'Several' if matches else 'No'} {kind}s match {query!r}: {shown}")
+    return matches[0]
+
+def match_names(query, names):
+    """The numbers in {number: name} with that name, else with a name starting with it (case-insensitive)"""
+    query = query.strip().lower()
+    return ([i for i, n in names.items() if n.lower() == query]
+            or [i for i, n in names.items() if n.lower().startswith(query)])
+
+def bar_text(bar):
+    return f"{bar:.3f}".rstrip("0").rstrip(".")
+
+def clip_runs(clips, bar):
+    """The clips of one item on a track, in order, as "9-17, 25-41 x2" (x2: two equal ones in a row)"""
+    runs = []
+    for clip in clips:
+        if runs:
+            first, count = runs[-1]
+            if (clip.start, clip.length, clip.offset) == (first.start + count * first.length, first.length, first.offset):
+                runs[-1] = first, count + 1
+                continue
+        runs.append((clip, 1))
+    texts = []
+    for first, count in runs:
+        unit = "second" if first.kind == "audio" else "beat"
+        texts.append(f"{bar_text(bar(first.start))}-{bar_text(bar(first.start + count * first.length))}"
+                     + (f" x{count}" if count > 1 else "")
+                     + (f" (from {unit} {bar_text(first.offset)})" if first.offset else ""))
+    return ", ".join(texts)
+
+def clip_labels(project, clips):
+    """{(kind, number): label} of the patterns and channels these clips play"""
+    items = []
+    for kind, number in sorted({(c.kind, c.number) for c in clips}):
+        if kind == "pattern":
+            name = project.patterns.get(number) or f"Pattern {number}"
+        else:
+            name = f"{project.channels.get(number) or f'Channel {number}'} ({kind})"
+        items.append({"kind": kind, "number": number, "name": name})
+    return {(item["kind"], item["number"]): label for item, label in zip(items, labels(items, "name", "number"))}
+
+def get_playlist(bars: str = "", track: str = "", arr: str = "", file: str = ""):
+    """
+    The playlist's clips, read in the background from the song's last save (a warning says if FL
+    has newer changes). Returns {"tracks": {"number name": {clip: "9-17, 25-41 x2"}}}: from bar 9 up
+    to bar 17 (1 = song start, decimals = part of a bar), then two equal clips in a row; "(from
+    beat 4)" = starts that far into its content. Clips are patterns unless marked (audio) or
+    (automation). Also, when the song has them: other arrangements, markers, time signatures.
+    bars: "25-41" or one bar "25": only clips sounding there. track: number, or name or its start.
+    arr: arrangement, number or name (default: the one open at the save). file: another song's
+    name or its start, or absolute .flp path; adds the file used and when it was saved.
+    """
+    first, end = bar_range(bars)
+    song, warnings = (find_song(file), []) if file else find_open_song()
+    project = flp.read(song)
+    if not project.arrangements:
+        raise ValueError(f"{song.name} has no playlist data.")
+    arrangements = {i: a.name for i, a in enumerate(project.arrangements, 1)}
+    shown = numbered(arr, arrangements, "arrangement") if arr else min(project.current + 1, len(arrangements))
+    arrangement = project.arrangements[shown - 1]
+    signatures = project.signatures(arrangement)
+    bar = functools.partial(project.bar, signatures=signatures)
+
+    clips = arrangement.clips
+    names = clip_labels(project, clips)
+    if track:
+        tracks = {t: arrangement.track_names.get(t) or f"Track {t}" for t in range(1, flp.PLAYLIST_TRACKS + 1)}
+        only = numbered(track, tracks, "track")
+        clips = [c for c in clips if c.track == only]
+    rows = {}
+    for clip in sorted(clips, key=lambda c: (c.track, c.start)):
+        if bar(clip.start) < end and bar(clip.start + clip.length) > first:
+            label = f"{clip.track} {arrangement.track_names.get(clip.track, '')}".strip()
+            if clip.track in arrangement.muted_tracks:
+                label += " (muted)"
+            name = names[clip.kind, clip.number] + (" (muted)" if clip.muted else "")
+            rows.setdefault(label, {}).setdefault(name, []).append(clip)
+
+    result = {"tracks": {label: {name: clip_runs(same, bar) for name, same in items.items()}
+                         for label, items in rows.items()}}
+    if len(arrangements) > 1:
+        result["arrangement"] = arrangements.pop(shown)
+        result["others"] = arrangements
+    markers = {bar_text(bar(m.tick)): m.name for m in arrangement.markers if m.name}
+    if markers:
+        result["markers"] = markers
+    changes = {bar_text(start): f"{beats}/{unit}" for _, start, beats, unit in signatures}
+    if changes != {"1": "4/4"}:
+        result["signatures"] = changes
+    if file:
+        result["file"], result["saved"] = str(song), saved_at(song)
+    return with_warnings(result, warnings)
 
 # No API lists, adds or renames arrangements. The playlist caption's "Current Arrangement"
 # button opens a menu: a header, the arrangements, a header, Clone, Rename, Delete, Merge
@@ -4069,7 +4252,7 @@ TOOLS = [
     list_midi_ports, play, pause, stop, record, change_tempo, get_tempo, get_fl_log,
     get_pattern_names, get_channel_names, get_channel, get_pattern, get_all_patterns, get_notes, add_notes, remove_notes, replace_notes, undo, redo, save,
     set_permissions, get_mixer_track, get_plugin_params, set_plugin_param, change_preset, set_channel, set_mixer_track,
-    set_pattern, set_playlist_track, place_pattern, delete_clip, arrangement, record_automation, automation_clip,
+    set_pattern, set_playlist_track, get_playlist, place_pattern, delete_clip, arrangement, record_automation, automation_clip,
     instrument_track, add_instrument, add_effect, sidechain, send_melody, send_midi_note,
 ]
 

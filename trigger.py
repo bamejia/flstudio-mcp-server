@@ -1,8 +1,8 @@
 """
 flstudio MCP server entry point.
 
-The code lives in fl_bridge.py (the MIDI/SysEx link to FL Studio) and
-fl_tools.py (the tools). The reload_server tool re-imports both from disk and
+The code lives in fl_bridge.py (the MIDI/SysEx link to FL Studio), flp.py (reads
+saved projects) and fl_tools.py (the tools). The reload_server tool re-imports them from disk and
 tells the client the tool list changed, so code changes take effect without
 restarting the Claude app. Only changes to this file need a full restart.
 """
@@ -17,7 +17,9 @@ from mcp.server.stdio import stdio_server
 
 import fl_bridge
 import fl_tools
+import flp
 
+MODULES = (fl_bridge, flp, fl_tools)  # in the order to reload them: fl_tools uses the others
 mcp = FastMCP("flstudio")
 _registered_tools = []
 
@@ -33,19 +35,19 @@ def register_tools():
 @mcp.tool()
 async def reload_server(ctx: Context) -> str:
     """
-    Reload fl_bridge.py, fl_tools.py and FL's mcp_handlers.py after editing them (no restart).
+    Reload fl_bridge.py, flp.py, fl_tools.py and FL's mcp_handlers.py after editing them (no restart).
     Ports and the FL log are kept; a syntax error reloads nothing. New tools, changed
     parameters, trigger.py and device_test.py still need an app restart / reload in FL.
     """
-    for module in (fl_bridge, fl_tools):
+    for module in MODULES:
         try:
             py_compile.compile(module.__file__, doraise=True)
         except py_compile.PyCompileError as e:
             return f"Not reloaded, nothing changed: {module.__name__} has an error.\n{e.msg}"
     old_tools = set(_registered_tools)
     try:
-        importlib.reload(fl_bridge)
-        importlib.reload(fl_tools)
+        for module in MODULES:
+            importlib.reload(module)
     except Exception as e:
         return f"Reload failed, the previous tools are still active: {type(e).__name__}: {e}"
     register_tools()
