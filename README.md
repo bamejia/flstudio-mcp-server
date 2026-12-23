@@ -4,9 +4,11 @@ An MCP server that lets an AI assistant (an MCP client such as Claude) read and 
 FL Studio on Windows. It can:
 - play and stop, and change the tempo;
 - read and edit piano roll notes;
+- read a whole song, also one that isn't open: the playlist's clips and the notes;
 - change channels, mixer tracks, patterns, plugin settings and presets;
 - add instruments and effects;
 - place pattern clips and manage arrangements;
+- duck one mixer track from another (sidechain);
 - record automation and make automation clips.
 
 It talks to FL Studio through a MIDI controller script that runs inside FL, connected over a
@@ -16,7 +18,7 @@ FL's keyboard shortcuts. The mouse is the last resort, used only when you allow 
 ## How it works
 
 ```
-MCP client  <-- stdio -->  trigger.py (fl_tools.py, fl_bridge.py)
+MCP client  <-- stdio -->  trigger.py (fl_tools.py, fl_bridge.py, flp.py)
                                 |
                      loopMIDI port "loopMIDI Port" (both directions)
                                 |
@@ -30,8 +32,11 @@ MCP client  <-- stdio -->  trigger.py (fl_tools.py, fl_bridge.py)
   - requests and replies go as JSON in SysEx messages (manufacturer ID `7D`, in 200-byte chunks);
   - tempo uses plain CC messages;
   - the FL script's `print()` output comes back too, readable with `get_fl_log`.
-- FL's controller API can't read piano roll notes, and the controller script can't read or
-  write files. For notes, the server therefore:
+- FL's controller API can't list the playlist's clips or read piano roll notes, but the saved
+  project (`.flp`) holds them all. `flp.py` reads that file (FL Studio 20 to 25; it never writes
+  to it), so FL isn't disturbed.
+- To change notes, or to read them while the project has unsaved changes, the server uses FL
+  itself. The controller script can't read or write files, so the server:
   1. writes a request file;
   2. brings FL to the front and presses Ctrl+Alt+Y ("Run last script again");
   3. FL reruns the `ExportNotes` piano roll script, which applies any note changes and writes
@@ -125,15 +130,21 @@ Tags:
 - `get_channel(channel, fields)`: a channel's type, plugin, mixer track, volume, pan, pitch,
   mute/solo, and color (opt-in field `color`).
 - `get_pattern(pattern, channel, fields)`: per-channel data of a pattern: steps, settings,
-  notes, or the instruments used. `pattern_color` gives the pattern's color. Notes are [F].
+  notes, or the instruments used. `pattern_color` gives the pattern's color. Notes are [F]
+  with unsaved changes.
 - `get_all_patterns(fields)`: the same for every non-empty pattern.
 - `get_mixer_track(track, fields)`: a mixer track's name, volume, pan, mute/solo/arm,
   effects, sends and routed channels.
 - `get_plugin_params(channel | track+slot, name_filter, limit)`: the parameters of a channel's
   plugin or a mixer effect.
 
+- `get_playlist(bars, track, arr, file)`: where each clip plays, per track, in bars; also
+  markers, time signatures and other arrangements. It shows the project as last saved, and
+  warns if FL has newer changes. `file` reads another song.
+
 **Piano roll notes** [F]
-- `get_notes(channel, pattern, out)`: a channel's notes; `out` writes them to a JSON file instead.
+- `get_notes(channel, pattern, out, file)`: a channel's notes; `out` writes them to a JSON file
+  instead. [F] only with unsaved changes. `file` reads another song.
 - `add_notes(channel, notes, pattern, return_notes)`: add notes, keeping the existing ones.
 - `remove_notes(channel, notes, pattern, return_notes)`: remove matching notes.
 - `replace_notes(channel, file, track, pattern)`: make a piano roll match a track of a `.mid`
@@ -149,7 +160,12 @@ Tags:
 - `set_plugin_param(param, value, channel | track+slot)`: set a parameter, as 0-1 or as the
   text FL shows ("-6 dB", "1.2 kHz", "Low pass").
 - `change_preset(steps, name, channel | track+slot)`: step through presets or pick one by name.
+- `sidechain(src, dst, slot, thr, ratio, att, rel, knee, input)`: duck mixer track `dst` from
+  `src` (for example the bass from the kick) with a Fruity Limiter, which it adds if there is
+  none. [F] [M]
 - `undo(steps)` / `redo(steps)`: move through FL's undo history.
+- `save(ok)`: save the project over its own file, in the background. Without `ok` it only saves
+  files with "claude" in their name; the assistant should ask you before it saves over yours.
 
 **Plugins**
 - `add_instrument(plugin, link, track)`: add a channel with an instrument from FL's plugin
@@ -179,8 +195,8 @@ Tags:
 **Server and diagnostics**
 - `set_permissions(mouse, focus)`: switch the focus and mouse permissions (see below).
 - `get_fl_log(lines, contains, clear)`: recent `print()` output and errors from the FL script.
-- `reload_server()`: reload `fl_bridge.py`, `fl_tools.py` and FL's `mcp_handlers.py` after
-  you edit them, without a restart.
+- `reload_server()`: reload `fl_bridge.py`, `flp.py`, `fl_tools.py` and FL's `mcp_handlers.py`
+  after you edit them, without a restart.
 - `list_midi_ports()`: the MIDI output port names.
 
 **Older MIDI-note tools** (prefer `add_notes`)
@@ -210,6 +226,11 @@ video in a browser or a video player, FL Studio, Claude, and screensavers.
 the window in front. If another window took the front (for example, you clicked somewhere
 else), the tool stops instead of typing into that window.
 
+**Your mouse and keyboard wait, and Esc stops.** While a tool has FL in front, your own mouse and
+keyboard input is blocked, so you can't type or click into its work by accident. You get it back
+when the tool is done, and after 10 seconds at the latest. Press Esc to stop the tool at any
+time: you get your input back at once, and the tool cleans up and doesn't try again.
+
 **Ask before sound.** `play`, `record_automation`, `send_melody` and `send_midi_note` have an
 `ok` flag (default false). Without it they refuse when FL's sound would play over something:
 - a full-screen app on any monitor (videos count here);
@@ -227,7 +248,14 @@ and temporarily rename the target playlist track. They put all of this back when
 ## Limits and known issues
 
 - **ExportNotes must be FL's last-run piano roll script.** FL forgets this when it restarts:
-  until you run Tools > Scripting > ExportNotes once by hand, the note tools time out.
+  until you run Tools > Scripting > ExportNotes once by hand, the tools that change notes time
+  out, and so does reading notes with unsaved changes.
+- `get_playlist` and `get_notes` find the open project by its name in FL's `Projects` folder
+  (under `Documents`, also on OneDrive). For a project saved somewhere else, give `get_playlist`
+  its full path as `file`; `get_notes` then reads the piano roll instead.
+- Songs saved by FL Studio's trial version, or by versions before 20, can't be read from the file.
+- `place_pattern`, `delete_clip` and `automation_clip` count bars in the song's first time
+  signature; after a time signature change their bars differ from FL's (and `get_playlist`'s).
 - Note tools and mouse tools take FL's focus for a moment, and they take seconds: about
   2.5 s to place a clip, 4-8 s for an arrangement action, about 4 s to add an effect (FL is
   in front for only 0.5-2 s of that, plus about half a second per open mixer effect window).
@@ -288,7 +316,7 @@ Combos that FL already uses are switched off and reported in FL's View > Script 
 
 ## Development
 
-- After editing `fl_bridge.py`, `fl_tools.py` or `fl-studio-script\mcp_handlers.py`, call
+- After editing `fl_bridge.py`, `flp.py`, `fl_tools.py` or `fl-studio-script\mcp_handlers.py`, call
   `reload_server`. A file with a syntax error is not loaded, and the old code keeps running.
 - To try a tool before restarting the client, call it from a script in the repo's venv (it
   opens its own MIDI connection):
