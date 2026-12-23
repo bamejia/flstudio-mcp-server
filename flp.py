@@ -107,16 +107,19 @@ class Project:
     arrangements: list[Arrangement] = field(default_factory=list)
     current: int = 0  # index of the arrangement that was open
 
+    def notes_known(self):
+        """Whether the notes are in the format this module knows"""
+        return not any(len(value) % NOTE.size for value in self.notes.values())
+
     def pattern_notes(self, pattern):
         """The Notes of all channels in a pattern (its number)"""
-        value = self.notes.get(pattern, b"")
-        if len(value) % NOTE.size:
-            raise ValueError("The notes are in a format this tool doesn't know.")
+        if not self.notes_known():
+            raise ValueError("The song's notes are in a format this tool doesn't know.")
         return [Note(channel, number, start, length, velocity / 128, pan / 128, release / 128, fcut / 255, fres / 255,
                      pitch - 120, more & NOTE_COLOR, bool(flags & NOTE_SLIDE), bool(more & NOTE_PORTA),
                      bool(more & NOTE_MUTED))
                 for start, flags, channel, length, number, _, pitch, release, more, pan, velocity, fcut, fres
-                in NOTE.iter_unpack(value)]
+                in NOTE.iter_unpack(self.notes.get(pattern, b""))]
 
     def signatures(self, arrangement):
         """The time signatures as [(first tick, its bar, beats, unit)]; a change starts a new bar"""

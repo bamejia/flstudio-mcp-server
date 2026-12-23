@@ -313,13 +313,15 @@ def read_notes(channel, pattern=None, new_notes=None, removed_notes=None):
     return {"notes": notes, "removed": removed, "warnings": warnings, "ppq": ppq}
 
 def unchanged_song():
-    """The open project as its file has it (flp.Project); None if FL has newer changes, or no file fits"""
+    """The open project as its file has it (flp.Project); None if FL has newer changes, no file
+    fits or its notes can't be read"""
     if fl_request("unsaved"):
         return None
     try:
-        return flp.read(find_open_song()[0])
+        song = flp.read(find_open_song()[0])
     except (FLStudioError, ValueError):
         return None
+    return song if song.notes_known() else None
 
 def song_notes(project, pattern):
     """{channel index: notes as get_notes} of a pattern (its number) in a saved project; {} without one"""
