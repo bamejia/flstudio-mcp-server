@@ -256,17 +256,26 @@ def grid_steps(notes):
     muted notes, which the grid leaves out"""
     return {int(n["start"] * 4) for n in notes if not n.get("muted")}
 
+def fits_channel(expect, notes):
+    """Whether notes (as get_notes) can be all of a channel's in a pattern; expect: FL's step_notes.
+    ExportNotes checks the open piano roll the same way before it changes anything."""
+    starts = {step for step in grid_steps(notes) if step < expect["steps"]}
+    return starts == {step for step, _ in expect["notes"]} and all(
+        any(n["note"] == number and n["start"] * 4 < step + 1 and (n["start"] + n["length"]) * 4 > step - 0.01
+            for n in notes) for step, number in expect["notes"])
+
 def read_notes(channel, pattern=None, new_notes=None, removed_notes=None):
     """Export one channel's piano roll notes in a pattern (channel: name or global index),
     after removing removed_notes ({note, start}) and adding new_notes ({note, start,
-    length, velocity}) if given. Returns {"notes", "removed", "warnings"}."""
+    length, velocity}) if given. Returns {"notes", "removed", "warnings"}. Raises, with nothing
+    changed, if FL shows another channel's notes."""
     require("focus")  # before any change, so a refusal leaves FL as it was
     prep = fl_request("prepare_piano_roll", channel=channel, pattern=pattern)
     debug_trail = []
 
     def step(action, want_open=None, timeout=1.5):
         """Send one piano roll step; FL applies it after the request returns, so poll for the result"""
-        state = fl_request("piano_roll_step", action=action)
+        state = fl_request("piano_roll_step", action=action, channel=prep["channel"])
         deadline = time.time() + timeout
         while want_open is not None and state["visible"] != want_open and time.time() < deadline:
             time.sleep(0.05)
@@ -276,14 +285,11 @@ def read_notes(channel, pattern=None, new_notes=None, removed_notes=None):
 
     def open_piano_roll():
         # Runs once FL Studio is in front (doing this while FL is in the background
-        # stops Windows from bringing it forward). showWindow alone keeps the channel
-        # the piano roll last showed; closing it and reopening it with F7 switches it
-        # to the selected channel. FL's caption is just "Piano roll -", so this only
-        # checks the piano roll has focus; the step-grid comparison below checks the channel.
-        step("show", want_open=True)
+        # stops Windows from bringing it forward). FL's caption is just "Piano roll -", so
+        # this only checks the piano roll has focus; ExportNotes checks the channel.
         step("hide", want_open=False)
-        if not step("f7", want_open=True)["visible"]:
-            raise FLStudioError(f"FL Studio's piano roll didn't reopen. Steps: {debug_trail}")
+        if not step("open", want_open=True)["visible"]:
+            raise FLStudioError(f"FL Studio's piano roll didn't open. Steps: {debug_trail}")
         step("focus")
         time.sleep(0.1)
         caption = step("state")["caption"]
@@ -296,25 +302,26 @@ def read_notes(channel, pattern=None, new_notes=None, removed_notes=None):
         try:
             edits = {key: value for key, value in (("add_notes", new_notes), ("remove_notes", removed_notes)) if value}
             state = run_export_notes(before_shortcut=open_piano_roll, window_warnings=warnings,
-                                     request=edits or None)
+                                     request={"expect": prep["expect"], **edits})
         except FLStudioError as e:
             raise FLStudioError(f"{e} Steps: {debug_trail}") if debug_trail and "Steps:" not in str(e) else e
+        if state.get("wrong_channel"):
+            raise FLStudioError(f"FL's piano roll didn't show the notes of {prep['channel_name']}; nothing was "
+                                f"changed. Steps: {debug_trail}")
+        ppq = state["ppq"]
+        notes = sorted((compact_note(n, ppq) for n in state["notes"]), key=note_order)
+        removed = state.get("removed", 0)
+        if new_notes or removed:
+            # Channels with the same notes (or none) pass ExportNotes' check: see that this one changed
+            if not wait_for(lambda: fits_channel(fl_request("step_notes", channel=prep["channel"]), notes), bool, 1.0):
+                move_history(1, undo=True)
+                raise FLStudioError(f"FL changed the notes of another channel than {prep['channel_name']}, so the "
+                                    "change was undone.")
     finally:
         fl_request("restore_selection", **prep["restore"])
-    ppq = state["ppq"]
-    notes = sorted((compact_note(n, ppq) for n in state["notes"]), key=note_order)
-    removed = state.get("removed", 0)
     if removed_notes and removed < len(removed_notes):
         warnings.append(f"Only {removed} of {len(removed_notes)} notes were found and removed "
                         "(matched by note number and start).")
-    # Notes that don't fit FL's step grid suggest the wrong piano roll was read. The grid was
-    # read before any edits, so expect the added notes' steps too; a removed note may empty its
-    # step, so with removals the notes only have to fit in the grid.
-    note_steps = sorted(grid_steps(notes))
-    expected_steps = sorted(set(prep["steps_on"]) | grid_steps(new_notes or []))
-    if (not set(note_steps) <= set(expected_steps)) if removed_notes else note_steps != expected_steps:
-        warnings.append(f"{prep['channel_name']}: note start steps {note_steps} don't match the step grid "
-                        f"{expected_steps}; the export may come from a different piano roll.")
     return {"notes": notes, "removed": removed, "warnings": warnings, "ppq": ppq}
 
 def unchanged_song():
@@ -609,8 +616,7 @@ def replace_notes(channel: str, file: str, track: str = "0", pattern: str = ""):
     edited = read_notes(channel, pattern or None,
                         new_notes=[{k: n[k] for k in NOTE_KEYS} for n in add],
                         removed_notes=[{"note": n["note"], "start": n["start"]} for n in remove])
-    # The step-grid check is meant for small edits; here the result is checked against the file
-    warnings += [w for w in edited["warnings"] if w not in warnings and "step grid" not in w]
+    warnings += [w for w in edited["warnings"] if w not in warnings]
     result = {"removed": edited["removed"], "added": len(add), "kept": kept, "total": len(edited["notes"])}
     off_remove, off_add, _ = diff_notes(edited["notes"], target, edited["ppq"])
     if off_remove or off_add:
