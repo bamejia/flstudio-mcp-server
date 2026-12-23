@@ -1,0 +1,210 @@
+"""
+Reads saved FL Studio projects (.flp); FL Studio isn't needed. FL's scripting API can't list
+the playlist's clips, the file holds them all.
+
+A project is two chunks: FLhd (format, channel count, ticks per beat) and FLdt, a list of
+events, each an id byte and a value. The id gives the value's size: below 64 one byte, below
+128 two, below 192 four, from there on as many as the count before it says. An event belongs
+to the newest pattern, channel or arrangement event before it. No official description
+exists: these facts were checked on 2885 projects saved by FL 20 to 25.
+"""
+import bisect
+import math
+import struct
+from dataclasses import dataclass, field
+from pathlib import Path, PureWindowsPath
+from typing import NamedTuple
+
+# Event ids
+BEATS_PER_BAR, BEAT_UNIT = 17, 18
+CHANNEL_TYPE = 21
+REGISTERED = 28  # 0: saved by the trial version
+MARKER_BEATS, MARKER_UNIT = 33, 34
+NEW_CHANNEL, NEW_PATTERN, NEW_ARRANGEMENT = 64, 65, 99
+CURRENT_ARRANGEMENT = 100
+MARKER = 148  # its place in ticks, its type in the top byte
+THREE_BYTES = 172  # FL 25.2's own, the one id that breaks the size rule
+PATTERN_NAME, SAMPLE, VERSION, CHANNEL_NAME, MARKER_NAME = 193, 196, 199, 203, 205  # 203 also names mixer effects, later on
+CLIPS, TRACK, TRACK_NAME, ARRANGEMENT_NAME = 233, 238, 239, 241
+
+SIGNATURE_MARKER = 8  # marker type: the time signature changes here
+AUTOMATION_CHANNEL = 5  # channel type
+PLAYLIST_TRACKS = 500
+
+# A clip: place, PATTERN_BASE, its channel or PATTERN_BASE + its pattern, length, 499 - track
+# index, group, 2 unknown bytes, flags, 4 unknown bytes, where in its content it starts and ends
+CLIP = struct.Struct("<IHHIHH2xH4x4s4x")
+CLIP_SIZES = (80, 60, 32)  # FL 25, FL 21-24, FL 20
+PATTERN_BASE = 20480
+CLIP_MUTED = 0x2000
+OFF_THE_SONG = 0x7FFFFF80  # FL parks some clips here, 5 million bars in
+
+
+class Clip(NamedTuple):
+    """start, length: ticks. offset: where in its content it starts, in beats (audio: seconds)"""
+    track: int
+    start: int
+    length: int
+    kind: str  # "pattern", "audio" or "automation"
+    number: int  # of its pattern or channel
+    muted: bool
+    offset: float
+
+
+@dataclass
+class Marker:
+    tick: int
+    changes_signature: bool
+    name: str = ""
+    beats: int = 4
+    unit: int = 4
+
+
+@dataclass
+class Arrangement:
+    name: str = ""
+    clips: list[Clip] = field(default_factory=list)
+    markers: list[Marker] = field(default_factory=list)
+    track_names: dict[int, str] = field(default_factory=dict)  # only tracks with a name of their own
+    muted_tracks: set[int] = field(default_factory=set)
+
+
+@dataclass
+class Project:
+    ppq: int  # ticks per beat
+    beats: int = 4  # the time signature at the song start
+    unit: int = 4
+    patterns: dict[int, str] = field(default_factory=dict)  # names; only patterns with a name of their own
+    channels: dict[int, str] = field(default_factory=dict)
+    arrangements: list[Arrangement] = field(default_factory=list)
+    current: int = 0  # index of the arrangement that was open
+
+    def signatures(self, arrangement):
+        """The time signatures as [(first tick, its bar, beats, unit)]; a change starts a new bar"""
+        found = [(0, 1, self.beats, self.unit)]
+        for marker in sorted(arrangement.markers, key=lambda m: m.tick):
+            if marker.changes_signature:
+                bar = math.ceil(round(self.bar(marker.tick, found), 6))
+                found.append((marker.tick, bar, marker.beats, marker.unit))
+        return found
+
+    def bar(self, tick, signatures):
+        """The bar a tick is in (1 = song start), with decimals for the part of the bar before it"""
+        first, bar, beats, unit = signatures[bisect.bisect_right(signatures, tick, key=lambda s: s[0]) - 1]
+        return bar + (tick - first) / (self.ppq * 4 * beats / unit)
+
+
+def events(data, position):
+    """The (id, value) events from position on; values of 192 and up are bytes, the others numbers"""
+    while position < len(data):
+        event = data[position]
+        position += 1
+        if event == THREE_BYTES:
+            size = 3
+        elif event < 192:
+            size = (1, 2, 4)[event // 64]
+        else:  # the count: 7 bits per byte, the lowest first; the top bit says another byte follows
+            size = shift = 0
+            more = True
+            while more:
+                size |= (data[position] & 0x7F) << shift
+                more = data[position] & 0x80
+                shift += 7
+                position += 1
+        value = data[position:position + size]
+        yield event, value if event >= 192 else int.from_bytes(value, "little")
+        position += size
+
+def text(value):
+    return value.decode("utf-16-le", "replace").rstrip("\0").strip()
+
+def read_clips(value, ppq, channel_types):
+    """The clips of a CLIPS event"""
+    size = next((s for s in CLIP_SIZES if len(value) % s == 0
+                 and all(CLIP.unpack_from(value, at)[1] == PATTERN_BASE for at in range(0, len(value), s))), None)
+    if size is None:
+        raise ValueError("its playlist is in a format this tool doesn't know")
+    clips = []
+    for at in range(0, len(value), size):
+        start, _, item, length, row, _, flags, offset = CLIP.unpack_from(value, at)
+        if start >= OFF_THE_SONG:
+            continue
+        if item > PATTERN_BASE:
+            kind, number = "pattern", item - PATTERN_BASE
+            offset = struct.unpack("<i", offset)[0] / ppq
+        else:
+            kind, number = "automation" if channel_types.get(item) == AUTOMATION_CHANNEL else "audio", item
+            offset = struct.unpack("<f", offset)[0] / (1 if kind == "automation" else 1000)
+        clips.append(Clip(PLAYLIST_TRACKS - row, start, length, kind, number, bool(flags & CLIP_MUTED),
+                          round(offset, 3) if offset > 0 else 0))  # "from the start" is 0, -1 or not a number
+    return clips
+
+def read(path):
+    """The Project saved in a .flp file. ValueError if it can't be read."""
+    try:
+        return parse(Path(path).read_bytes())
+    except (ValueError, IndexError, struct.error) as e:
+        reason = str(e) if type(e) is ValueError else "it's damaged"
+        raise ValueError(f"Can't read {Path(path).name}: {reason}.") from None
+
+def parse(data):
+    if data[:4] != b"FLhd":
+        raise ValueError("it isn't an FL Studio project")
+    header_size, _, _, ppq = struct.unpack_from("<IHHH", data, 4)
+    first_event = 8 + header_size + 8
+    if len(data) < first_event + struct.unpack_from("<I", data, first_event - 4)[0]:
+        raise ValueError("it isn't complete (FL may still be saving it)")
+    project = Project(ppq)
+    pattern = channel = arrangement = marker = None
+    channel_types = {}
+    for event, value in events(data, first_event):
+        if event == VERSION:
+            version = value.decode("ascii", "replace").rstrip("\0")
+            if int(version.split(".")[0]) < 20:
+                raise ValueError(f"it was saved by FL Studio {version}; this tool reads FL Studio 20 and newer")
+        elif event == REGISTERED and value == 0:
+            raise ValueError("FL Studio's trial version saved it, which scrambles the file")
+        elif event == NEW_PATTERN:
+            pattern = value
+        elif event == PATTERN_NAME:
+            project.patterns[pattern] = text(value)
+        elif event == NEW_CHANNEL:
+            channel = value
+            project.channels[channel] = ""
+        elif event == NEW_ARRANGEMENT:
+            arrangement = Arrangement()
+            project.arrangements.append(arrangement)
+            track = 0
+        elif event == CURRENT_ARRANGEMENT:
+            project.current = value
+        elif arrangement is None:
+            if event == BEATS_PER_BAR:
+                project.beats = value
+            elif event == BEAT_UNIT:
+                project.unit = value
+            elif event == CHANNEL_TYPE:
+                channel_types[channel] = value
+            elif event == CHANNEL_NAME:
+                project.channels[channel] = text(value)
+            elif event == SAMPLE and not project.channels[channel]:  # FL shows the file's name then
+                project.channels[channel] = PureWindowsPath(text(value)).stem
+        elif event == ARRANGEMENT_NAME:
+            arrangement.name = text(value)
+        elif event == CLIPS:
+            arrangement.clips = read_clips(value, ppq, channel_types)
+        elif event == TRACK:
+            track = struct.unpack_from("<I", value)[0]
+            if not value[12]:  # its switch is off
+                arrangement.muted_tracks.add(track)
+        elif event == TRACK_NAME:
+            arrangement.track_names[track] = text(value)
+        elif event == MARKER:
+            marker = Marker(value & 0xFFFFFF, value >> 24 == SIGNATURE_MARKER)
+            arrangement.markers.append(marker)
+        elif event == MARKER_BEATS:
+            marker.beats = value
+        elif event == MARKER_UNIT:
+            marker.unit = value
+        elif event == MARKER_NAME:
+            marker.name = text(value)
+    return project

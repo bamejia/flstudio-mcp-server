@@ -98,9 +98,22 @@ def open_output_port():
         raise IOError(f"No MIDI output named '{OUTPUT_PORT_NAME}'.{hint} Available outputs: {mido.get_output_names()}")
     return mido.open_output(names[0])
 
+# FL Studio hears its own replies too (one loopMIDI port both ways), and a message sent while it
+# still takes in a long reply's echo can be lost: 3 in 4 requests sent at once after a whole Vital's
+# get_plugin_params (310 chunks) timed out, 1 in 5 after 5 ms, none after 15 ms (2026-12-15). So a
+# message waits until FL has had ECHO_WAIT per chunk of the last message it sent.
+ECHO_WAIT = 0.0003  # s per chunk (310 chunks -> 93 ms, 6x the gap that sufficed)
+_quiet_at = 0.0  # time.perf_counter() at which FL has taken in its last message's echo
+
+def wait_for_echo():
+    wait = _quiet_at - time.perf_counter()
+    if wait > 0:
+        time.sleep(wait)
+
 def send(msg):
     """Send a MIDI message, reopening the port once if loopMIDI dropped it"""
     global output_port
+    wait_for_echo()
     if output_port is None:
         output_port = open_output_port()
     try:
@@ -123,6 +136,7 @@ def on_fl_message(msg):
         print(f"Error handling MIDI from FL Studio: {type(e).__name__}: {e}", file=sys.stderr)
 
 def handle_sysex(data):
+    global _quiet_at
     msg_type, msg_id = data[1], data[2]
     index = (data[3] << 7) | data[4]
     count = (data[5] << 7) | data[6]
@@ -134,6 +148,8 @@ def handle_sysex(data):
     if len(chunks) < count:
         return
     del _partial_sysex[key]
+    if msg_type != SYSEX_REQUEST:  # FL's message, not a request's echo
+        _quiet_at = time.perf_counter() + ECHO_WAIT * count
     payload = json.loads(b''.join(chunks[i] for i in range(count)).decode('ascii'))
     if msg_type == SYSEX_LOG:
         fl_log.append((time.time(), str(payload)))
@@ -168,6 +184,17 @@ def send_sysex(msg_type, obj):
 
 class FLStudioError(Exception):
     pass
+
+class StoppedByUser(Exception):
+    """The user pressed Esc (not an FLStudioError, so nothing retries it or carries on)"""
+
+stop_pressed = threading.Event()  # set by block_input when the user presses Esc
+
+def stop_if_asked():
+    """Raise StoppedByUser once if the user pressed Esc; what cleans up after it isn't stopped"""
+    if stop_pressed.is_set():
+        stop_pressed.clear()
+        raise StoppedByUser("Stopped: the user pressed Esc. Don't run it again unless they ask.")
 
 # --- What the user allows ------------------------------------------------------
 # The user switches these in chat (set_permissions): taking focus (bringing FL to
@@ -206,6 +233,7 @@ def require(*names):
 
 def fl_request(cmd, timeout=10.0, **args):
     """Run a command in the FL Studio script and return its result"""
+    stop_if_asked()
     if not ensure_listener():
         raise FLStudioError(f"No MIDI input named '{INPUT_PORT_NAME}'. Available inputs: {mido.get_input_names()}")
     request_id = next(_request_ids)
@@ -255,6 +283,7 @@ kernel32 = ctypes.WinDLL("kernel32")
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
 user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindow.argtypes = [wintypes.HWND]
 user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
@@ -263,6 +292,7 @@ user32.GetWindow.restype = wintypes.HWND
 user32.GetForegroundWindow.restype = wintypes.HWND
 user32.IsIconic.argtypes = [wintypes.HWND]
 user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.RedrawWindow.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT), wintypes.HRGN, wintypes.UINT]
 user32.BringWindowToTop.argtypes = [wintypes.HWND]
 user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
@@ -280,6 +310,7 @@ user32.GetParent.argtypes = [wintypes.HWND]
 user32.GetParent.restype = wintypes.HWND
 user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
 user32.GetAncestor.restype = wintypes.HWND
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user32.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
@@ -431,31 +462,124 @@ def fl_main_window():
             or (unowned or windows)[0][0])
     return main, {hwnd for hwnd, _ in windows}
 
+INPUT_BLOCK_SECONDS = 10.0  # at most: then the user has the mouse and keyboard back, whatever happens
+WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT = 13, 14, 0x12
+RELEASES = {0x101, 0x105, 0x202, 0x205, 0x208, 0x20C}  # WM_(SYS)KEYUP, WM_L/R/M/XBUTTONUP
+INJECTED = {WH_KEYBOARD_LL: (8, 0x10), WH_MOUSE_LL: (12, 1)}  # where a hook's event has its flags, and the bit
+HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
+user32.SetWindowsHookExW.restype = wintypes.HHOOK
+user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+user32.CallNextHookEx.restype = ctypes.c_ssize_t
+user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+user32.SetTimer.restype = ctypes.c_size_t
+user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+user32.PeekMessageW.argtypes = user32.GetMessageW.argtypes + [wintypes.UINT]
+user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
+kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+def block_input(ready, seconds):
+    """Thread body: swallow the user's mouse and keyboard for seconds at most, and set stop_pressed
+    when they press Esc (which also gives their input back at once), until it gets WM_QUIT.
+    ready: a queue that gets (thread id, whether both hooks are in). Injected events (the tools'
+    own) pass, and so do key and button releases, so nothing stays held down. Windows drops the
+    hooks if the process ends."""
+    end = time.monotonic() + seconds
+    stopped = esc_held = False
+
+    def swallow(kind, message, event):
+        """Whether to drop this event of the user's"""
+        nonlocal end, stopped, esc_held
+        if kind == WH_KEYBOARD_LL and wintypes.DWORD.from_address(event).value == VK_ESCAPE:
+            if message in RELEASES:
+                esc_held = False
+            elif esc_held:  # its repeats
+                return True
+            elif not stopped:
+                stopped, esc_held, end = True, True, 0
+                stop_pressed.set()
+                return True
+        return time.monotonic() < end and message not in RELEASES
+
+    def hook(kind):
+        offset, bit = INJECTED[kind]
+
+        def proc(code, message, event):
+            if (code >= 0 and not wintypes.DWORD.from_address(event + offset).value & bit
+                    and swallow(kind, message, event)):
+                return 1
+            return user32.CallNextHookEx(None, code, message, event)
+        return HOOKPROC(proc)
+    message = wintypes.MSG()
+    user32.PeekMessageW(ctypes.byref(message), None, 0, 0, 0)  # makes the thread's message queue
+    procs = {kind: hook(kind) for kind in INJECTED}  # (kept: Windows calls them)
+    hooks = [user32.SetWindowsHookExW(kind, proc, kernel32.GetModuleHandleW(None), 0) for kind, proc in procs.items()]
+    try:
+        ready.put((kernel32.GetCurrentThreadId(), all(hooks)))
+        if all(hooks) and user32.SetTimer(None, 0, int(seconds * 1000), None):
+            while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:  # runs the hooks; 0: WM_QUIT
+                if hooks[1]:  # the timer's: the mouse is free; the keyboard hook stays for Esc
+                    user32.UnhookWindowsHookEx(hooks[1])
+                    hooks[1] = None
+    finally:
+        for handle in filter(None, hooks):
+            user32.UnhookWindowsHookEx(handle)
+
+@contextlib.contextmanager
+def input_blocked(warnings, seconds=INPUT_BLOCK_SECONDS):
+    """Block the user's mouse and keyboard meanwhile (the tools' own input passes), so nothing they
+    press lands in FL; for seconds at most, then they work again even if the action goes on. Their
+    Esc stops the action (StoppedByUser) at its next step at any time, also after that."""
+    held_until = time.monotonic() + 1.0  # let the user finish a click or key press first
+    while any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in range(1, 255)) and time.monotonic() < held_until:
+        time.sleep(0.02)
+    ready = queue.Queue()
+    thread = threading.Thread(target=block_input, args=(ready, seconds), daemon=True)
+    thread.start()
+    thread_id, blocked = ready.get()
+    if not blocked:
+        warnings.append("Couldn't block your mouse and keyboard while FL had the focus (Esc won't stop it).")
+    try:
+        try:
+            yield
+        finally:
+            user32.PostThreadMessageW(thread_id, WM_QUIT, 0, 0)
+            thread.join(1.0)
+        stop_if_asked()
+    finally:
+        stop_pressed.clear()
+
 @contextlib.contextmanager
 def focus_kept(window_warnings):
-    """Afterwards, if FL Studio is in front, hand focus back to the window the user was in
+    """Block the user's input meanwhile (input_blocked: some seconds at most; their Esc stops it).
+    Afterwards, if FL Studio is in front, hand focus back to the window the user was in
     (any app) and slot FL back under the window that was just above it, so every window
     ends up in the same stacking order as before; minimize FL again if it was. Problems
     are appended to window_warnings. Yields (FL's main window, its window handles)."""
     require("focus")
-    target, fl_handles = fl_main_window()
-    previous = user32.GetForegroundWindow()
-    was_minimized = bool(user32.IsIconic(target))
-    above_fl = visible_window_above(target)
-    try:
-        yield target, fl_handles
-    finally:
-        # Unless the user already switched to another window meanwhile
-        if previous and user32.GetForegroundWindow() in {hwnd for hwnd, _ in fl_windows()}:
-            focus_window(previous)
-            if above_fl and visible_window_above(target) != above_fl:
-                if not user32.SetWindowPos(target, above_fl, 0, 0, 0, 0,
-                                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE):
-                    error = ctypes.get_last_error()  # read before any other Windows call overwrites it
-                    window_warnings.append(f"Couldn't put FL Studio back under {window_title(above_fl)!r} "
-                                           f"(Windows error {error})")
-            if was_minimized:
-                user32.ShowWindow(target, SW_SHOWMINNOACTIVE)
+    with input_blocked(window_warnings):
+        target, fl_handles = fl_main_window()
+        previous = user32.GetForegroundWindow()
+        was_minimized = bool(user32.IsIconic(target))
+        above_fl = visible_window_above(target)
+        try:
+            yield target, fl_handles
+        finally:
+            # Unless the user already switched to another window meanwhile
+            if previous and user32.GetForegroundWindow() in {hwnd for hwnd, _ in fl_windows()}:
+                focus_window(previous)
+                if above_fl and visible_window_above(target) != above_fl:
+                    if not user32.SetWindowPos(target, above_fl, 0, 0, 0, 0,
+                                               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE):
+                        error = ctypes.get_last_error()  # read before any other Windows call overwrites it
+                        window_warnings.append(f"Couldn't put FL Studio back under {window_title(above_fl)!r} "
+                                               f"(Windows error {error})")
+                if was_minimized:
+                    user32.ShowWindow(target, SW_SHOWMINNOACTIVE)
 
 @contextlib.contextmanager
 def fl_in_front(window_warnings):
@@ -480,13 +604,22 @@ def open_in_fl(path):
 
 # --- Mouse (only while the user allows it) --------------------------------------
 # FL's forms are real child windows, so their rectangles anchor click positions, and
-# WindowFromPoint tells what a click would hit. FL keeps floating forms (piano roll,
-# plugin windows) above docked ones whatever the stacking order says, so forms in the
-# way are hidden for the moment and shown again afterwards.
+# WindowFromPoint tells what a click would hit. Detached forms (mixer, piano roll, plugin
+# windows) always stay above FL's main window, and docked ones (playlist, plugin windows)
+# share one workspace panel, so forms in the way are hidden for the moment and shown
+# again afterwards.
 MOUSEEVENTF_MOVE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP = 0x0001, 0x0002, 0x0004
 MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP = 0x0008, 0x0010
-GA_ROOT = 2
+GA_PARENT, GA_ROOT = 1, 2
 SW_HIDE, SW_SHOWNA = 0, 8
+WM_CLOSE = 0x0010
+GWL_STYLE, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_APPWINDOW = -16, 0x00C00000, 0x80, 0x40000
+user32.GetDesktopWindow.restype = wintypes.HWND
+# How long to watch for a window a plugin opens when its form is shown again
+# (VOCALOID6 opened its editor 0.2-0.3 s after)
+POPUP_WAIT = 1.0
+# RedrawWindow: invalidate, erase, frame, children, paint now
+RDW_REPAINT = 0x1 | 0x4 | 0x400 | 0x80 | 0x100
 
 def class_name(hwnd):
     buffer = ctypes.create_unicode_buffer(64)
@@ -507,34 +640,79 @@ def child_windows(parent):
     user32.EnumChildWindows(parent, WNDENUMPROC(collect), 0)
     return found
 
-def form_under(x, y, main):
-    """The FL form a click at (x, y) would hit: the child of main holding the window there,
-    a detached FL window, or None for another app's window"""
+def parent_window(hwnd):
+    """hwnd's parent, or None for a top-level window (GetParent would give its owner)"""
+    parent = user32.GetAncestor(hwnd, GA_PARENT)
+    return None if not parent or parent == user32.GetDesktopWindow() else parent
+
+def window_line(hwnd, last):
+    """hwnd and its parents, up to last (or the top)"""
+    line = [hwnd]
+    while line[-1] != last and len(line) < 64:
+        parent = parent_window(line[-1])
+        if not parent or parent in line:
+            break
+        line.append(parent)
+    return line
+
+def form_under(x, y, main, target):
+    """What a click at (x, y) would hit: target if the click lands in it; else the FL form
+    covering it there (a form docked beside it, as plugin windows are beside the playlist, or
+    a detached FL window); main if FL's main window itself is there; None for another app"""
     hwnd = user32.WindowFromPoint(wintypes.POINT(x, y))
-    root = user32.GetAncestor(hwnd, GA_ROOT) if hwnd else None
+    if not hwnd:
+        return None
+    line = window_line(hwnd, main)
+    if target in line:
+        return target
+    root = user32.GetAncestor(hwnd, GA_ROOT)
     if root != main:
         return root if root in {h for h, _ in fl_windows()} else None
-    while user32.GetParent(hwnd) and user32.GetParent(hwnd) != main:
-        hwnd = user32.GetParent(hwnd)
-    return hwnd
+    # The window in hwnd's line that sits beside target or one of its parents
+    target_line = set(window_line(target, main))
+    return next((h for h in line if h not in target_line and parent_window(h) in target_line), main)
+
+def holds_plugin(form):
+    return class_name(form) == "TPluginForm" or any(cls == "TPluginForm" for _, cls, *_ in child_windows(form))
+
+def close_popups(known, wait=POPUP_WAIT):
+    """Watch wait seconds for FL windows not in known (FL's own forms aside) and close each
+    as its X button would: hiding one instead leaves its plugin thinking it's open, so the
+    plugin doesn't open it again. Returns [(title, closed)]."""
+    posted = {}
+    end = time.time() + wait
+    while time.time() < end:
+        for hwnd, title in fl_windows():
+            if hwnd not in known and hwnd not in posted and app_window(hwnd) and not class_name(hwnd).startswith("T"):
+                user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+                posted[hwnd] = title
+        time.sleep(0.02)
+    if posted:
+        time.sleep(0.1)
+    return [(title, not (user32.IsWindow(hwnd) and user32.IsWindowVisible(hwnd))) for hwnd, title in posted.items()]
+
+def app_window(hwnd):
+    """A window with a title bar or a taskbar button, not a tooltip, menu or shadow"""
+    style, ex = user32.GetWindowLongW(hwnd, GWL_STYLE), user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+    return bool(((style & WS_CAPTION) == WS_CAPTION or ex & WS_EX_APPWINDOW) and not ex & WS_EX_TOOLWINDOW)
 
 @contextlib.contextmanager
-def uncovered(target_form):
+def uncovered(target_form, warnings=None):
     """Yields clear(x, y): hides the FL forms covering target_form at (x, y). They're shown
-    again on exit."""
+    again on exit; a window a plugin opens then (VOCALOID6 opens its editor) is closed and
+    noted in warnings."""
     main = fl_main_window()[0]
-    top = target_form
-    while user32.GetParent(top) and user32.GetParent(top) != main:
-        top = user32.GetParent(top)
-    hidden = []
+    hidden, open_before = [], {hwnd for hwnd, _ in fl_windows()}
 
     def clear(x, y):
         for _ in range(10):
-            form = form_under(int(x), int(y), main)
-            if form == top:
+            form = form_under(int(x), int(y), main, target_form)
+            if form == target_form:
                 return
             if form is None:
                 raise FLStudioError(f"Another app's window covers FL Studio at ({x:.0f}, {y:.0f}).")
+            if form == main:
+                break
             user32.ShowWindow(form, SW_HIDE)
             hidden.append(form)
             time.sleep(0.05)
@@ -542,8 +720,18 @@ def uncovered(target_form):
     try:
         yield clear
     finally:
+        known = open_before | {hwnd for hwnd, _ in fl_windows()} | set(hidden)
         for form in reversed(hidden):
             user32.ShowWindow(form, SW_SHOWNA)
+            # FL doesn't repaint a form shown behind its back: it would keep a stale picture
+            # (seen: the channel rack showing the playlist) until something redraws it
+            user32.RedrawWindow(form, None, None, RDW_REPAINT)
+        if any(holds_plugin(form) for form in hidden):
+            for title, closed in close_popups(known):
+                if warnings is not None:
+                    warnings.append(f"Closed {title!r}, which a plugin opened when its window was shown again"
+                                    if closed else f"{title!r} opened when a plugin window was shown again "
+                                    "and didn't close")
 
 @contextlib.contextmanager
 def cursor_kept():
@@ -600,6 +788,16 @@ def fl_top_windows(cls):
         if class_name(hwnd) == cls and right > left and bottom > top:
             found.append(hwnd)
     return found
+
+def fl_forms(cls):
+    """(handle, title) of FL's open windows of a class: detached (top-level) or docked in one"""
+    forms = []
+    for hwnd, title in fl_windows():
+        if class_name(hwnd) == cls:
+            forms.append((hwnd, title))
+        forms += [(child, child_title) for child, child_cls, child_title, _, visible in child_windows(hwnd)
+                  if visible and child_cls == cls]
+    return forms
 
 def foreground_class():
     """Class name of the window that has the keyboard focus's top-level window"""
@@ -919,6 +1117,7 @@ def require_fl_in_front():
     """Raise unless FL Studio is in front: keys and clicks go to the window in front, which may be a
     game that just opened or wherever the user clicked. FL isn't brought back, so the user's typing
     never lands in it."""
+    stop_if_asked()
     if not fl_is_in_front():
         front = user32.GetForegroundWindow()
         raise FLStudioError(f"{window_title(front).strip() or 'Another window'!r} is in front instead of FL "

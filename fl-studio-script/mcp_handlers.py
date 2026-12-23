@@ -145,9 +145,10 @@ def pattern_beats(p):
     return pattern_steps(p) / STEPS_PER_BEAT
 
 def read_pattern(p, channel_indexes, fields):
-    """Read one pattern. Steps need it to be the active pattern, so jump to it and back."""
+    """Read one pattern. Steps need it to be the active pattern, so jump to it and back (a jump
+    can select another channel)."""
     step_count = pattern_steps(p)
-    original = patterns.patternNumber()
+    original, selected = patterns.patternNumber(), channels.selectedChannel(True, 0, True)
     if "steps" in fields and p != original:
         patterns.jumpToPattern(p)
     try:
@@ -155,7 +156,7 @@ def read_pattern(p, channel_indexes, fields):
         chans = [channel_data(c, fields, step_count) for c in channel_indexes] if fields else []
     finally:
         if patterns.patternNumber() != original:
-            patterns.jumpToPattern(original)
+            req_restore_selection(original, selected)
     if set(fields) == {"steps"} and len(chans) > 1:
         chans = [ch for ch in chans if ch["steps_on"]]  # only steps asked for: skip channels without any
     return {"pattern": p, "name": patterns.getPatternName(p), "length_beats": pattern_beats(p),
@@ -253,9 +254,10 @@ def req_restore_selection(pattern, channel):
 MIXER_SLOTS = 10  # effect slots per mixer track
 
 def last_mixer_track():
-    """Index of the last insert track. TN_LastIns said 500 in a project with tracks 0-19
-    (trackCount() 20), and trackCount() may also count a special 'current' track."""
-    return min(mixer.getTrackInfo(getattr(midi, "TN_LastIns", 2)), mixer.trackCount() - 1)
+    """Index of the last insert track. TN_LastIns says 500 in a project with 18 inserts;
+    trackCount() (20 there) counts Master and, last, FL's hidden 'current' track, which has an
+    insert's name but no strip."""
+    return min(mixer.getTrackInfo(getattr(midi, "TN_LastIns", 2)), mixer.trackCount() - 2)
 
 def find_mixer_track(track):
     """Mixer track index from a number (0 = Master) or a name or its start (case-insensitive)"""
@@ -327,18 +329,67 @@ def req_free_mixer_track():
             return t
     return None
 
-def req_active_effect(focus=False, track=None, slot=None):
+def req_active_effect(track=None, slot=None):
     """The mixer effect whose window has focus ([track, slot], its name) or None, and the
-    focused FL window's caption; focus focuses that effect's window (to close it with
-    ui.escape: browser loads replace the active effect), or the given track and slot's. While
-    the browser has focus this says None, yet a load still replaces the effect active before."""
+    focused FL window's caption; track and slot focus that slot's effect window first (opening
+    it). While another window has focus this says None, though effect windows may be open."""
     if track is not None:
         mixer.focusEditor(find_mixer_track(track), slot)
     active = mixer.getActiveEffectIndex()
-    if active is not None and focus:
-        mixer.focusEditor(*active)
     return {"active": active, "name": plugins.getPluginName(*active, True) if active is not None else None,
             "focused": ui.getFocusedFormCaption()}
+
+def effect_caption(t, name):
+    """The window caption of an effect named name on mixer track t, as Windows lists it: the
+    name, then "(<mixer track name>)", with an invisible marker character after each (an
+    instrument's window with the same name and mixer track has the same caption)"""
+    return f"{name}\ue5a0 ({mixer.getTrackName(t)})\ue5ff"
+
+def req_effect_windows(captions):
+    """[track, slot, caption] of the mixer effects whose window caption (effect_caption) is one
+    of these (FL's open plugin windows)"""
+    captions = set(captions)
+    found = []
+    for t in range(last_mixer_track() + 1):
+        for s in range(MIXER_SLOTS):
+            if plugins.isValid(t, s):
+                caption = effect_caption(t, plugins.getPluginName(t, s, True))
+                if caption in captions:
+                    found.append([t, s, caption])
+    return found
+
+def req_effect_caption(track, slot=None, name=None):
+    """The window caption (effect_caption) of the effect in a mixer track's slot, or of one
+    named name there"""
+    t = find_mixer_track(track)
+    return effect_caption(t, plugins.getPluginName(t, int(slot), True) if name is None else name)
+
+def req_sends_into(track):
+    """[track, name] of the mixer tracks with an active send into a mixer track, in track order"""
+    t = find_mixer_track(track)
+    return [[s, mixer.getTrackName(s)] for s in range(last_mixer_track() + 1)
+            if s != t and mixer.getRouteSendActive(s, t)]
+
+def req_mixer_view(src=None, dst=None, hide=False):
+    """Show and focus the mixer, scrolled so mixer track dst's strip shows, with src the current
+    track (selected without scrolling to it: its send switches show on the other strips). Returns
+    whether the mixer showed before and the names the server finds strips by: src's, dst's and its
+    neighbours' (None for a strip without a send switch: Master, past the last insert, src), and
+    shared: how many mixer tracks have dst's name. hide: only hide the mixer."""
+    if hide:
+        ui.hideWindow(midi.widMixer)
+        return None
+    s, d = find_mixer_track(src), find_mixer_track(dst)
+    visible = bool(ui.getVisible(midi.widMixer))
+    ui.showWindow(midi.widMixer)
+    ui.setFocused(midi.widMixer)
+    mixer.setTrackNumber(d, getattr(midi, "curfxScrollToMakeVisible", 1))
+    mixer.setTrackNumber(s, 0)
+    last = last_mixer_track()
+    name = lambda t: mixer.getTrackName(t) if 1 <= t <= last and t != s else None
+    shared = sum(mixer.getTrackName(t) == mixer.getTrackName(d) for t in range(last + 1))
+    return {"visible": visible, "src": mixer.getTrackName(s), "dst": mixer.getTrackName(d),
+            "left": name(d - 1), "right": name(d + 1), "shared": shared}
 
 def req_channels_on(track):
     """Indices of the channels routed to a mixer track"""
@@ -536,9 +587,11 @@ def find_param(param, plugin):
         return matches[0]  # with duplicate names, the first
     raise no_match("parameter", param, [n for n in names if n], matches)
 
-def param_state(p, plugin):
+def param_state(p, plugin, exact=False):
+    """exact: the value unrounded (to put a parameter back as it was)"""
+    value = plugins.getParamValue(p, *plugin)
     return {"index": p, "name": plugins.getParamName(p, *plugin),
-            "value": finite(plugins.getParamValue(p, *plugin), 4),
+            "value": value if exact else finite(value, 4),
             "display": plugins.getParamValueString(p, *plugin).strip() or None}
 
 def req_set_param(param, value, channel=None, track=None, slot=None):
@@ -548,15 +601,16 @@ def req_set_param(param, value, channel=None, track=None, slot=None):
     plugins.setParamValue(float(value), p, plugin[0], plugin[1], midi.PIM_None, plugin[2])
     return param_state(p, plugin)
 
-def req_param_state(param, channel=None, track=None, slot=None):
-    """A plugin parameter's value and text (some plugins, like Vital, update the text only
-    after the request that set it)"""
+def req_param_state(param, channel=None, track=None, slot=None, exact=False):
+    """A plugin parameter's value (exact: unrounded) and text (some plugins, like Vital, update
+    the text only a moment after the request that set it)"""
     plugin = plugin_target(channel, track, slot)
-    return param_state(find_param(param, plugin), plugin)
+    return param_state(find_param(param, plugin), plugin, exact)
 
 def req_probe_param(param, values, channel=None, track=None, slot=None):
     """A parameter's display text at each 0-1 value (to find the value for a text like "-6 dB");
-    the parameter is put back afterwards"""
+    the parameter is put back afterwards. Plugins that update their text late (Vital) show
+    the old text at every value: the server then sets one value per request (set_param)."""
     plugin = plugin_target(channel, track, slot)
     p = find_param(param, plugin)
     original = plugins.getParamValue(p, *plugin)
@@ -860,6 +914,10 @@ def req_api_names(module):
         raise ValueError(f"module is one of {API_MODULES}")
     return [n for n in dir(importlib.import_module(module)) if not n.startswith("_")]
 
+def req_save():
+    """Save the project over its own file, as Ctrl+S"""
+    transport.globalTransport(midi.FPT_Save, 1)
+
 def req_song_state():
     """Song-mode facts for the playlist: song length, time selection, performance mode"""
     import arrangement
@@ -880,11 +938,12 @@ def req_time_selection(start=None, end=None):
         arrangement.selectionSet(round(start * ppq), round(end * ppq))
     return [arrangement.selectionStart() / ppq, arrangement.selectionEnd() / ppq]
 
-def req_tweak(param, value, channel=None, track=None, slot=None):
+def req_tweak(param, value, channel=None, track=None, slot=None, restore=False):
     """Set a control through the API, which makes it FL's last tweaked one (Tools > Last
     tweaked): a plugin parameter, a mixer effect's "mix" level, or (track without slot) a mixer
-    track's volume, pan or sep; value 0-1 (pan/sep: 0.5 = center). Returns the value it had,
-    the value it has (a stepped parameter rounds) and the parameter's name (plugins only)."""
+    track's volume, pan or sep; value 0-1 (pan/sep: 0.5 = center). restore: only put the value
+    back: set once, and not at all if it's already there (no undo entry). Returns the value it
+    had, the value it has (a stepped parameter rounds) and the parameter's name (plugins only)."""
     name = None
     if track is not None and slot is None:
         t = find_mixer_track(track)
@@ -908,9 +967,13 @@ def req_tweak(param, value, channel=None, track=None, slot=None):
         put = lambda v: plugins.setParamValue(v, p, plugin[0], plugin[1], midi.PIM_None, plugin[2])
     before = get()
     value = min(max(float(value), 0.0), 1.0)
-    # A set that changes nothing may not count as a tweak: move it a little first
-    put(value + 0.01 if value < 0.5 else value - 0.01)
-    put(value)
+    if restore:
+        if abs(before - value) > 1e-6:  # value: a reply's, rounded to 6 places
+            put(value)
+    else:
+        # A set that changes nothing may not count as a tweak: move it a little first
+        put(value + 0.01 if value < 0.5 else value - 0.01)
+        put(value)
     return {"before": finite(before, 6), "after": finite(get(), 6), "name": name}
 
 # --- Playlist (mouse) -----------------------------------------------------------
@@ -964,6 +1027,8 @@ REQUEST_HANDLERS = {
     "hint": req_hint,
     "arrangement_jog": req_arrangement_jog,
     "api_names": req_api_names,
+    "save": req_save,
+    "unsaved": lambda: bool(general.getChangedFlag()),
     "song_state": req_song_state,
     "time_selection": req_time_selection,
     "tweak": req_tweak,
@@ -986,7 +1051,11 @@ REQUEST_HANDLERS = {
     "browser": req_browser,
     "ui": req_ui,
     "active_effect": req_active_effect,
+    "effect_windows": req_effect_windows,
+    "effect_caption": req_effect_caption,
     "channels_on": req_channels_on,
+    "sends_into": req_sends_into,
+    "mixer_view": req_mixer_view,
     "get_channel": req_get_channel,
     "prepare_piano_roll": req_prepare_piano_roll,
     "piano_roll_step": req_piano_roll_step,
