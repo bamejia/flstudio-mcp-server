@@ -185,6 +185,17 @@ def send_sysex(msg_type, obj):
 class FLStudioError(Exception):
     pass
 
+class StoppedByUser(Exception):
+    """The user pressed Esc (not an FLStudioError, so nothing retries it or carries on)"""
+
+stop_pressed = threading.Event()  # set by block_input when the user presses Esc
+
+def stop_if_asked():
+    """Raise StoppedByUser once if the user pressed Esc; what cleans up after it isn't stopped"""
+    if stop_pressed.is_set():
+        stop_pressed.clear()
+        raise StoppedByUser("Stopped: the user pressed Esc. Don't run it again unless they ask.")
+
 # --- What the user allows ------------------------------------------------------
 # The user switches these in chat (set_permissions): taking focus (bringing FL to
 # the front for a moment, for shortcut keys) is allowed unless they switch it off;
@@ -222,6 +233,7 @@ def require(*names):
 
 def fl_request(cmd, timeout=10.0, **args):
     """Run a command in the FL Studio script and return its result"""
+    stop_if_asked()
     if not ensure_listener():
         raise FLStudioError(f"No MIDI input named '{INPUT_PORT_NAME}'. Available inputs: {mido.get_input_names()}")
     request_id = next(_request_ids)
@@ -450,7 +462,7 @@ def fl_main_window():
             or (unowned or windows)[0][0])
     return main, {hwnd for hwnd, _ in windows}
 
-INPUT_BLOCK_SECONDS = 5.0  # at most: then the user has the mouse and keyboard back, whatever happens
+INPUT_BLOCK_SECONDS = 10.0  # at most: then the user has the mouse and keyboard back, whatever happens
 WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT = 13, 14, 0x12
 RELEASES = {0x101, 0x105, 0x202, 0x205, 0x208, 0x20C}  # WM_(SYS)KEYUP, WM_L/R/M/XBUTTONUP
 INJECTED = {WH_KEYBOARD_LL: (8, 0x10), WH_MOUSE_LL: (12, 1)}  # where a hook's event has its flags, and the bit
@@ -471,18 +483,34 @@ kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 
 def block_input(ready, seconds):
-    """Thread body: swallow the user's mouse and keyboard until it gets WM_QUIT or seconds pass.
+    """Thread body: swallow the user's mouse and keyboard for seconds at most, and set stop_pressed
+    when they press Esc (which also gives their input back at once), until it gets WM_QUIT.
     ready: a queue that gets (thread id, whether both hooks are in). Injected events (the tools'
     own) pass, and so do key and button releases, so nothing stays held down. Windows drops the
     hooks if the process ends."""
     end = time.monotonic() + seconds
+    stopped = esc_held = False
+
+    def swallow(kind, message, event):
+        """Whether to drop this event of the user's"""
+        nonlocal end, stopped, esc_held
+        if kind == WH_KEYBOARD_LL and wintypes.DWORD.from_address(event).value == VK_ESCAPE:
+            if message in RELEASES:
+                esc_held = False
+            elif esc_held:  # its repeats
+                return True
+            elif not stopped:
+                stopped, esc_held, end = True, True, 0
+                stop_pressed.set()
+                return True
+        return time.monotonic() < end and message not in RELEASES
 
     def hook(kind):
         offset, bit = INJECTED[kind]
 
         def proc(code, message, event):
-            if (code >= 0 and time.monotonic() < end and message not in RELEASES
-                    and not ctypes.c_uint.from_address(event + offset).value & bit):
+            if (code >= 0 and not wintypes.DWORD.from_address(event + offset).value & bit
+                    and swallow(kind, message, event)):
                 return 1
             return user32.CallNextHookEx(None, code, message, event)
         return HOOKPROC(proc)
@@ -493,7 +521,10 @@ def block_input(ready, seconds):
     try:
         ready.put((kernel32.GetCurrentThreadId(), all(hooks)))
         if all(hooks) and user32.SetTimer(None, 0, int(seconds * 1000), None):
-            user32.GetMessageW(ctypes.byref(message), None, 0, 0)  # the timer's or WM_QUIT; runs the hooks meanwhile
+            while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:  # runs the hooks; 0: WM_QUIT
+                if hooks[1]:  # the timer's: the mouse is free; the keyboard hook stays for Esc
+                    user32.UnhookWindowsHookEx(hooks[1])
+                    hooks[1] = None
     finally:
         for handle in filter(None, hooks):
             user32.UnhookWindowsHookEx(handle)
@@ -501,7 +532,8 @@ def block_input(ready, seconds):
 @contextlib.contextmanager
 def input_blocked(warnings, seconds=INPUT_BLOCK_SECONDS):
     """Block the user's mouse and keyboard meanwhile (the tools' own input passes), so nothing they
-    press lands in FL; for seconds at most, then they work again even if the action goes on"""
+    press lands in FL; for seconds at most, then they work again even if the action goes on. Their
+    Esc stops the action (StoppedByUser) at its next step at any time, also after that."""
     held_until = time.monotonic() + 1.0  # let the user finish a click or key press first
     while any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in range(1, 255)) and time.monotonic() < held_until:
         time.sleep(0.02)
@@ -510,16 +542,20 @@ def input_blocked(warnings, seconds=INPUT_BLOCK_SECONDS):
     thread.start()
     thread_id, blocked = ready.get()
     if not blocked:
-        warnings.append("Couldn't block your mouse and keyboard while FL had the focus.")
+        warnings.append("Couldn't block your mouse and keyboard while FL had the focus (Esc won't stop it).")
     try:
-        yield
+        try:
+            yield
+        finally:
+            user32.PostThreadMessageW(thread_id, WM_QUIT, 0, 0)
+            thread.join(1.0)
+        stop_if_asked()
     finally:
-        user32.PostThreadMessageW(thread_id, WM_QUIT, 0, 0)
-        thread.join(1.0)
+        stop_pressed.clear()
 
 @contextlib.contextmanager
 def focus_kept(window_warnings):
-    """Block the user's input meanwhile (input_blocked: a few seconds at most).
+    """Block the user's input meanwhile (input_blocked: some seconds at most; their Esc stops it).
     Afterwards, if FL Studio is in front, hand focus back to the window the user was in
     (any app) and slot FL back under the window that was just above it, so every window
     ends up in the same stacking order as before; minimize FL again if it was. Problems
@@ -1081,6 +1117,7 @@ def require_fl_in_front():
     """Raise unless FL Studio is in front: keys and clicks go to the window in front, which may be a
     game that just opened or wherever the user clicked. FL isn't brought back, so the user's typing
     never lands in it."""
+    stop_if_asked()
     if not fl_is_in_front():
         front = user32.GetForegroundWindow()
         raise FLStudioError(f"{window_title(front).strip() or 'Another window'!r} is in front instead of FL "
