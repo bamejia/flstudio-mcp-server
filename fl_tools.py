@@ -251,6 +251,11 @@ def compact_note(n, ppq):
 def note_order(note):
     return note["start"], note["note"]
 
+def grid_steps(notes):
+    """The steps FL's step grid marks for these notes (as get_notes): where each one starts, except
+    muted notes, which the grid leaves out"""
+    return {int(n["start"] * 4) for n in notes if not n.get("muted")}
+
 def read_notes(channel, pattern=None, new_notes=None, removed_notes=None):
     """Export one channel's piano roll notes in a pattern (channel: name or global index),
     after removing removed_notes ({note, start}) and adding new_notes ({note, start,
@@ -302,11 +307,11 @@ def read_notes(channel, pattern=None, new_notes=None, removed_notes=None):
     if removed_notes and removed < len(removed_notes):
         warnings.append(f"Only {removed} of {len(removed_notes)} notes were found and removed "
                         "(matched by note number and start).")
-    # FL's step grid marks the step each note starts on; a mismatch suggests the wrong piano
-    # roll was read. The grid was read before any edits, so expect the added notes' steps too;
-    # a removed note may empty its step, so with removals the notes only have to fit in the grid.
-    note_steps = sorted({n["time_ticks"] * 4 // ppq for n in state["notes"]})
-    expected_steps = sorted(set(prep["steps_on"]) | {int(n["start"] * 4) for n in new_notes or []})
+    # Notes that don't fit FL's step grid suggest the wrong piano roll was read. The grid was
+    # read before any edits, so expect the added notes' steps too; a removed note may empty its
+    # step, so with removals the notes only have to fit in the grid.
+    note_steps = sorted(grid_steps(notes))
+    expected_steps = sorted(set(prep["steps_on"]) | grid_steps(new_notes or []))
     if (not set(note_steps) <= set(expected_steps)) if removed_notes else note_steps != expected_steps:
         warnings.append(f"{prep['channel_name']}: note start steps {note_steps} don't match the step grid "
                         f"{expected_steps}; the export may come from a different piano roll.")
@@ -332,9 +337,9 @@ def song_notes(project, pattern):
 
 def channel_notes(saved, pattern, channel):
     """(notes as get_notes, warnings) of a channel in a pattern (its number) of the open project.
-    saved: its notes in the project's file, taken if they fit FL's step grid, which marks the
-    steps that notes start on; else from the piano roll. channel: FL's data, with the grid."""
-    if {int(n["start"] * 4) for n in saved} == set(channel["steps_on"]):
+    saved: its notes in the project's file, taken if they fit FL's step grid; else from the
+    piano roll. channel: FL's data, with the grid."""
+    if grid_steps(saved) == set(channel["steps_on"]):
         return saved, []
     read = read_notes(channel["index"], pattern)
     return read["notes"], read["warnings"]
@@ -358,7 +363,7 @@ def shape_patterns(data, fields, single_channel):
             continue
         channel_labels = labels(pattern["channels"], "name", "index")
         if fields == ["instruments"]:
-            # The step grid marks every note start, so a channel with notes has steps too
+            # The step grid marks where notes start, so a channel with notes that aren't muted has steps
             shaped[pattern_label] = [label for ch, label in zip(pattern["channels"], channel_labels)
                                      if ch["steps_on"]]
             continue
