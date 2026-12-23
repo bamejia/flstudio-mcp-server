@@ -145,9 +145,10 @@ def pattern_beats(p):
     return pattern_steps(p) / STEPS_PER_BEAT
 
 def read_pattern(p, channel_indexes, fields):
-    """Read one pattern. Steps need it to be the active pattern, so jump to it and back."""
+    """Read one pattern. Steps need it to be the active pattern, so jump to it and back (a jump
+    can select another channel)."""
     step_count = pattern_steps(p)
-    original = patterns.patternNumber()
+    original, selected = patterns.patternNumber(), channels.selectedChannel(True, 0, True)
     if "steps" in fields and p != original:
         patterns.jumpToPattern(p)
     try:
@@ -155,7 +156,7 @@ def read_pattern(p, channel_indexes, fields):
         chans = [channel_data(c, fields, step_count) for c in channel_indexes] if fields else []
     finally:
         if patterns.patternNumber() != original:
-            patterns.jumpToPattern(original)
+            req_restore_selection(original, selected)
     if set(fields) == {"steps"} and len(chans) > 1:
         chans = [ch for ch in chans if ch["steps_on"]]  # only steps asked for: skip channels without any
     return {"pattern": p, "name": patterns.getPatternName(p), "length_beats": pattern_beats(p),
@@ -913,6 +914,10 @@ def req_api_names(module):
         raise ValueError(f"module is one of {API_MODULES}")
     return [n for n in dir(importlib.import_module(module)) if not n.startswith("_")]
 
+def req_save():
+    """Save the project over its own file, as Ctrl+S"""
+    transport.globalTransport(midi.FPT_Save, 1)
+
 def req_song_state():
     """Song-mode facts for the playlist: song length, time selection, performance mode"""
     import arrangement
@@ -1022,6 +1027,8 @@ REQUEST_HANDLERS = {
     "hint": req_hint,
     "arrangement_jog": req_arrangement_jog,
     "api_names": req_api_names,
+    "save": req_save,
+    "unsaved": lambda: bool(general.getChangedFlag()),
     "song_state": req_song_state,
     "time_selection": req_time_selection,
     "tweak": req_tweak,

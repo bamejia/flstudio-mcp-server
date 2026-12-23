@@ -565,6 +565,28 @@ def redo(steps: int = 1):
     """Redo undone FL actions (steps). Returns FL's "position/length"."""
     return move_history(steps, undo=False)
 
+def save(ok: bool = False):
+    """
+    Save the open project over its own file (as Ctrl+S), in the background. Returns the file's name.
+    ok: true only once the user said to save over this file; else it refuses a file without
+    "claude" in its name.
+    """
+    file = window_title(fl_main_window()[0]).rpartition(" - FL Studio")[0]  # no API tells it
+    if not file:
+        raise FLStudioError("This project has no file yet, so FL would ask for a name: the user saves it once first.")
+    if not ok and "claude" not in file.lower():
+        raise FLStudioError(f"{file!r} is the user's own file. Ask them first; on their yes, call again with ok=true.")
+    try:
+        fl_request("save", timeout=30.0)
+        saved = not wait_for(lambda: fl_request("unsaved"), lambda unsaved: not unsaved, 5.0)
+    except FLStudioError:  # a box FL opened holds its script up
+        saved = False
+    if not saved:
+        box = fl_top_window("TMsgForm") or fl_top_window("#32770")
+        raise FLStudioError(f"{file!r} wasn't saved" + (f": FL Studio shows the box {window_title(box)!r}, which the "
+                                                        "user has to answer." if box else ", or FL didn't answer in time."))
+    return file
+
 MIXER_TRACK_FIELDS = ("name", "volume", "volume_db", "pan", "stereo_separation", "muted", "solo",
                       "armed", "effects_enabled", "effects", "sends_to", "channels")
 
@@ -4045,7 +4067,7 @@ def after_reload():
 
 TOOLS = [
     list_midi_ports, play, pause, stop, record, change_tempo, get_tempo, get_fl_log,
-    get_pattern_names, get_channel_names, get_channel, get_pattern, get_all_patterns, get_notes, add_notes, remove_notes, replace_notes, undo, redo,
+    get_pattern_names, get_channel_names, get_channel, get_pattern, get_all_patterns, get_notes, add_notes, remove_notes, replace_notes, undo, redo, save,
     set_permissions, get_mixer_track, get_plugin_params, set_plugin_param, change_preset, set_channel, set_mixer_track,
     set_pattern, set_playlist_track, place_pattern, delete_clip, arrangement, record_automation, automation_clip,
     instrument_track, add_instrument, add_effect, sidechain, send_melody, send_midi_note,
