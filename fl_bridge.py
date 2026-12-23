@@ -450,31 +450,100 @@ def fl_main_window():
             or (unowned or windows)[0][0])
     return main, {hwnd for hwnd, _ in windows}
 
+INPUT_BLOCK_SECONDS = 5.0  # at most: then the user has the mouse and keyboard back, whatever happens
+WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT = 13, 14, 0x12
+RELEASES = {0x101, 0x105, 0x202, 0x205, 0x208, 0x20C}  # WM_(SYS)KEYUP, WM_L/R/M/XBUTTONUP
+INJECTED = {WH_KEYBOARD_LL: (8, 0x10), WH_MOUSE_LL: (12, 1)}  # where a hook's event has its flags, and the bit
+HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
+user32.SetWindowsHookExW.restype = wintypes.HHOOK
+user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+user32.CallNextHookEx.restype = ctypes.c_ssize_t
+user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+user32.SetTimer.restype = ctypes.c_size_t
+user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+user32.PeekMessageW.argtypes = user32.GetMessageW.argtypes + [wintypes.UINT]
+user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
+kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+def block_input(ready, seconds):
+    """Thread body: swallow the user's mouse and keyboard until it gets WM_QUIT or seconds pass.
+    ready: a queue that gets (thread id, whether both hooks are in). Injected events (the tools'
+    own) pass, and so do key and button releases, so nothing stays held down. Windows drops the
+    hooks if the process ends."""
+    end = time.monotonic() + seconds
+
+    def hook(kind):
+        offset, bit = INJECTED[kind]
+
+        def proc(code, message, event):
+            if (code >= 0 and time.monotonic() < end and message not in RELEASES
+                    and not ctypes.c_uint.from_address(event + offset).value & bit):
+                return 1
+            return user32.CallNextHookEx(None, code, message, event)
+        return HOOKPROC(proc)
+    message = wintypes.MSG()
+    user32.PeekMessageW(ctypes.byref(message), None, 0, 0, 0)  # makes the thread's message queue
+    procs = {kind: hook(kind) for kind in INJECTED}  # (kept: Windows calls them)
+    hooks = [user32.SetWindowsHookExW(kind, proc, kernel32.GetModuleHandleW(None), 0) for kind, proc in procs.items()]
+    try:
+        ready.put((kernel32.GetCurrentThreadId(), all(hooks)))
+        if all(hooks) and user32.SetTimer(None, 0, int(seconds * 1000), None):
+            user32.GetMessageW(ctypes.byref(message), None, 0, 0)  # the timer's or WM_QUIT; runs the hooks meanwhile
+    finally:
+        for handle in filter(None, hooks):
+            user32.UnhookWindowsHookEx(handle)
+
+@contextlib.contextmanager
+def input_blocked(warnings, seconds=INPUT_BLOCK_SECONDS):
+    """Block the user's mouse and keyboard meanwhile (the tools' own input passes), so nothing they
+    press lands in FL; for seconds at most, then they work again even if the action goes on"""
+    held_until = time.monotonic() + 1.0  # let the user finish a click or key press first
+    while any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in range(1, 255)) and time.monotonic() < held_until:
+        time.sleep(0.02)
+    ready = queue.Queue()
+    thread = threading.Thread(target=block_input, args=(ready, seconds), daemon=True)
+    thread.start()
+    thread_id, blocked = ready.get()
+    if not blocked:
+        warnings.append("Couldn't block your mouse and keyboard while FL had the focus.")
+    try:
+        yield
+    finally:
+        user32.PostThreadMessageW(thread_id, WM_QUIT, 0, 0)
+        thread.join(1.0)
+
 @contextlib.contextmanager
 def focus_kept(window_warnings):
-    """Afterwards, if FL Studio is in front, hand focus back to the window the user was in
+    """Block the user's input meanwhile (input_blocked: a few seconds at most).
+    Afterwards, if FL Studio is in front, hand focus back to the window the user was in
     (any app) and slot FL back under the window that was just above it, so every window
     ends up in the same stacking order as before; minimize FL again if it was. Problems
     are appended to window_warnings. Yields (FL's main window, its window handles)."""
     require("focus")
-    target, fl_handles = fl_main_window()
-    previous = user32.GetForegroundWindow()
-    was_minimized = bool(user32.IsIconic(target))
-    above_fl = visible_window_above(target)
-    try:
-        yield target, fl_handles
-    finally:
-        # Unless the user already switched to another window meanwhile
-        if previous and user32.GetForegroundWindow() in {hwnd for hwnd, _ in fl_windows()}:
-            focus_window(previous)
-            if above_fl and visible_window_above(target) != above_fl:
-                if not user32.SetWindowPos(target, above_fl, 0, 0, 0, 0,
-                                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE):
-                    error = ctypes.get_last_error()  # read before any other Windows call overwrites it
-                    window_warnings.append(f"Couldn't put FL Studio back under {window_title(above_fl)!r} "
-                                           f"(Windows error {error})")
-            if was_minimized:
-                user32.ShowWindow(target, SW_SHOWMINNOACTIVE)
+    with input_blocked(window_warnings):
+        target, fl_handles = fl_main_window()
+        previous = user32.GetForegroundWindow()
+        was_minimized = bool(user32.IsIconic(target))
+        above_fl = visible_window_above(target)
+        try:
+            yield target, fl_handles
+        finally:
+            # Unless the user already switched to another window meanwhile
+            if previous and user32.GetForegroundWindow() in {hwnd for hwnd, _ in fl_windows()}:
+                focus_window(previous)
+                if above_fl and visible_window_above(target) != above_fl:
+                    if not user32.SetWindowPos(target, above_fl, 0, 0, 0, 0,
+                                               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE):
+                        error = ctypes.get_last_error()  # read before any other Windows call overwrites it
+                        window_warnings.append(f"Couldn't put FL Studio back under {window_title(above_fl)!r} "
+                                               f"(Windows error {error})")
+                if was_minimized:
+                    user32.ShowWindow(target, SW_SHOWMINNOACTIVE)
 
 @contextlib.contextmanager
 def fl_in_front(window_warnings):
