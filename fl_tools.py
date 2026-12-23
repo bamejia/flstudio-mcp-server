@@ -1781,7 +1781,8 @@ def delete_clip(bar: float, track: str):
 # No API lists the playlist's clips or tells where the open project's file is: get_playlist finds
 # the file by its name in these folders and reads the clips from it.
 ONEDRIVE = Path(os.environ.get("OneDrive", Path.home() / "OneDrive"))  # Claude starts the server without the variable
-PROJECT_FOLDERS = [FL_USER_DATA_DIR / "Projects", ONEDRIVE / "Documents" / "Image-Line" / "FL Studio" / "Projects"]
+PROJECT_FOLDERS = list(dict.fromkeys([FL_USER_DATA_DIR / "Projects",  # FL_USER_DATA_DIR can be the OneDrive one
+                                      ONEDRIVE / "Documents" / "Image-Line" / "FL Studio" / "Projects"]))
 
 def song_files(name):
     """The saved projects with this name, else those starting with it (case-insensitive). FL's
