@@ -38,7 +38,8 @@ MCP client  <-- stdio -->  trigger.py (fl_tools.py, fl_bridge.py, flp.py)
 - To change notes, or to read them while the project has unsaved changes, the server uses FL
   itself. The controller script can't read or write files, so the server:
   1. writes a request file;
-  2. brings FL to the front and presses Ctrl+Alt+Y ("Run last script again");
+  2. brings FL to the front and presses Ctrl+Alt+Y ("Run last script again"), or, if that wasn't
+     `ExportNotes`, picks it in the piano roll's Tools menu;
   3. FL reruns the `ExportNotes` piano roll script, which applies any note changes and writes
      every note to a JSON file.
 
@@ -79,8 +80,9 @@ The repo's `fl-studio-script\` folder holds the files that run inside FL Studio.
    - **Input:** select `loopMIDI Port`, enable it, set Controller type to **Test Controller**,
      and give it a port number (for example 10).
    - **Output:** select `loopMIDI Port` and give it the **same** port number.
-4. Open a piano roll and run **Tools > Scripting > ExportNotes** once, so it becomes FL's
-   "last script". You need to do this again after every FL restart (see Limits).
+4. Open a piano roll and pick **ExportNotes** in its Tools menu (the wrench, under Scripts) once,
+   so it becomes FL's "last script". If the server may use the mouse (`set_permissions`), it does
+   this itself, also after an FL restart (see Limits).
 
 ### 3. Add the server to your MCP client
 The server runs over stdio with `uv`. Example entry for Claude Desktop's
@@ -247,9 +249,10 @@ and temporarily rename the target playlist track. They put all of this back when
 
 ## Limits and known issues
 
-- **ExportNotes must be FL's last-run piano roll script.** FL forgets this when it restarts:
-  until you run Tools > Scripting > ExportNotes once by hand, the tools that change notes time
-  out, and so does reading notes with unsaved changes.
+- **ExportNotes must be FL's last-run piano roll script.** FL forgets this when it restarts, and
+  loses track of it when you add or remove a script. The tools that change notes (and reading
+  notes with unsaved changes) then start it from the piano roll's Tools menu, which takes a few
+  seconds and the mouse. If mouse use is off (the default), run it once by hand instead.
 - `get_playlist` and `get_notes` find the open project by its name in FL's `Projects` folder
   (under `Documents`, also on OneDrive). For a project saved somewhere else, give `get_playlist`
   its full path as `file`; `get_notes` then reads the piano roll instead.
@@ -285,8 +288,8 @@ and temporarily rename the target playlist track. They put all of this back when
 - **"No reply from FL Studio within …s"**: FL isn't running, or the Test Controller script
   isn't loaded on the loopMIDI input. Check MIDI Settings (input and output on the same port
   number) and reload the script there.
-- **"ExportNotes didn't respond to Ctrl+Alt+Y"**: run ExportNotes once by hand from the piano
-  roll (Tools > Scripting > ExportNotes), then try again. If it still fails, check that FL's
+- **"ExportNotes didn't respond"**: run ExportNotes once by hand from the piano roll's Tools menu
+  (the wrench, under Scripts), then try again. If it still fails, check that FL's
   user data folder isn't on OneDrive and that the paths match (Setup step 2).
 - **"Mouse use is switched off" / "Taking focus is switched off"**: that permission is off.
   Turn it on with `set_permissions` if you want this.
