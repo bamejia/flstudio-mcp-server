@@ -21,12 +21,13 @@ from mido import Message
 
 import flp
 from fl_bridge import (CC_TEMPO_LSB, CC_TEMPO_MSB, CC_TEMPO_REPLY_LSB, CC_TEMPO_REPLY_MSB,
-                       CC_TEMPO_REQUEST, FL_USER_DATA_DIR, INPUT_PORT_NAME, VK_CONTROL, VK_DOWN, VK_END,
+                       CC_TEMPO_REQUEST, FL_USER_DATA_DIR, INPUT_PORT_NAME, PIANO_ROLL_SCRIPTS_DIR,
+                       VK_CONTROL, VK_DOWN, VK_END,
                        VK_ESCAPE, VK_HOME, VK_L, VK_R, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP, FLStudioError,
                        ensure_listener, fl_in_front, fl_install_dir, child_windows, click, cursor_kept,
                        fl_log, fl_main_window, fl_request, focus_kept, focus_window, foreground_class, hover, fl_top_window,
                        require_fl_in_front, fl_forms, fl_top_windows, open_in_fl, permissions, press_keys,
-                       require, run_export_notes,
+                       press_ctrl_alt_y, require, run_export_notes,
                        save_permissions, drag, monitor_rect, screen_grab,
                        screen_colors, send, tempo_replies, type_text, uncovered, window_dpi, window_rect,
                        window_title, mouse_parked, fl_is_in_front, ask_before_sound, stop_if_asked)
@@ -264,14 +265,109 @@ def fits_channel(expect, notes):
         any(n["note"] == number and n["start"] * 4 < step + 1 and (n["start"] + n["length"]) * 4 > step - 0.01
             for n in notes) for step, number in expect["notes"])
 
+# The piano roll's Tools menu: FL's own tools, then a column with the scripts. Px at 100% scaling
+WRENCH = (37, 15)  # its button, from the piano roll's top left
+WRENCH_MENU = (380, 396)  # at least so wide (a long script name widens it), and so high
+SCRIPT_X, SCRIPT_ROW = 240, 67.2  # left of the scripts' names; the first one's middle (then MENU_ROW_EXACT each)
+SCRIPT_ROWS = 18  # from there to the menu's bottom
+EXPORT_NOTES_WIDTH = 59  # of the text "ExportNotes" there
+TEXT_CONTRAST = 150  # text differs at least this much (r + g + b) from its row's usual color
+
+def piano_roll_scripts():
+    """Names of the scripts FL lists in that menu, in its order: the user's and FL's own together"""
+    folders = PIANO_ROLL_SCRIPTS_DIR, fl_install_dir() / "System" / "Config" / "Piano roll scripts"
+    return sorted((path.stem for folder in folders for path in folder.glob("*.pyscript")), key=str.lower)
+
+def script_text_widths(menu):
+    """Widths (px at 100%) of the script names in the open menu, from the top; 0: an empty row"""
+    left, top, right, _ = window_rect(menu)
+    scale = window_dpi(menu) / 96
+    xs = range(round(left + SCRIPT_X * scale), round(right - 6 * scale))
+    half = round(5 * scale)
+    middles = [round(top + (SCRIPT_ROW + i * MENU_ROW_EXACT) * scale) for i in range(SCRIPT_ROWS)]
+    color = screen_grab(xs[0], middles[0] - half, xs[-1] + 1, middles[-1] + half + 1)
+    widths = []
+    for middle in middles:
+        columns = [[sum(color(x, y)) for y in range(middle - half, middle + half + 1)] for x in xs]
+        usual = collections.Counter(value for column in columns for value in column).most_common(1)[0][0]
+        text = [i for i, column in enumerate(columns) if any(abs(value - usual) > TEXT_CONTRAST for value in column)]
+        widths.append((text[-1] - text[0] + 1) / scale if text else 0)
+    return widths
+
+def pick_export_notes(warnings):
+    """Click ExportNotes in the Tools menu of the piano roll (in front). Another script could change
+    notes, so nothing is clicked (it raises) unless the menu shows as many scripts as there are
+    files, with a name as wide as ExportNotes in its row."""
+    names = piano_roll_scripts()
+    if "ExportNotes" not in names:
+        raise FLStudioError(f"ExportNotes.pyscript isn't in {PIANO_ROLL_SCRIPTS_DIR}.")
+    row = names.index("ExportNotes")
+    form = next((hwnd for hwnd, title in fl_forms("TEventEditForm") if title.startswith("Piano roll")), None)
+    if form is None:
+        raise FLStudioError("Couldn't find FL Studio's piano roll window.")
+
+    def as_expected(widths):
+        return ([width > 0 for width in widths] == [i < len(names) for i in range(SCRIPT_ROWS)]
+                and abs(widths[row] - EXPORT_NOTES_WIDTH) < 5)
+
+    with cursor_kept(), uncovered(form, warnings) as clear:
+        left, top, *_ = window_rect(form)
+        scale = window_dpi(form) / 96
+        x, y = left + WRENCH[0] * scale, top + WRENCH[1] * scale
+        clear(x, y)
+        try:
+            click(x, y)
+            menu = next(iter(wait_for(popups, bool, 1.5)), None)
+            if menu is None:
+                raise FLStudioError("The piano roll's Tools menu didn't open.")
+            left, top, right, bottom = window_rect(menu)
+            scale = window_dpi(menu) / 96
+            width, height = (right - left) / scale, (bottom - top) / scale
+            if width < WRENCH_MENU[0] or abs(height - WRENCH_MENU[1]) > SNAP_MENU_SLACK:
+                raise FLStudioError("The menu that opened isn't the piano roll's Tools menu as expected "
+                                    f"({width:.0f}x{height:.0f}).")
+            widths = wait_for(lambda: script_text_widths(menu), as_expected, 1.0)
+            if not as_expected(widths):
+                raise FLStudioError(f"Couldn't tell which script in FL's menu is ExportNotes (files: {names}; widths "
+                                    f"of the names in the menu: {[round(width) for width in widths if width]}).")
+            click(left + (SCRIPT_X + 20) * scale, top + (SCRIPT_ROW + row * MENU_ROW_EXACT) * scale)
+            wait_for(popups, lambda open_menus: not open_menus, 1.5)
+        finally:
+            escape_menu()
+
+def export_notes_again(answer, closed, before, prep, warnings):
+    """Run ExportNotes after its shortcut got no answer: FL forgot it (it does when it restarts), or the
+    shortcut ran another script: the last one run, or the one now in its place (FL remembers the
+    last script by its position in the list, which moves when a script is added or removed).
+    answer, closed: run_export_notes'; before: undo_state from before the shortcut; prep:
+    prepare_piano_roll's reply. Returns its output, or None."""
+    added = history_added(before)  # (FL replies once it's done with a slow script)
+    state = answer(0)
+    if state:
+        return state
+    changed = lambda: fl_request("step_notes", channel=prep["channel"]) != prep["expect"]
+    undo_it = added or changed()  # added is None if FL's history is full
+    if undo_it:
+        move_history(added or 1, undo=True)
+        if changed():
+            raise FLStudioError("FL ran another piano roll script instead of ExportNotes, and its change couldn't "
+                                f"be undone: check the notes of {prep['channel_name']}.")
+        warnings.append("FL ran another piano roll script first; what it did was undone.")
+    if permissions()["mouse"]:
+        pick_export_notes(warnings)
+    elif not closed and not undo_it and fl_is_in_front():
+        press_ctrl_alt_y()  # in case FL missed it
+    return answer(3.5)
+
 def read_notes(channel, pattern=None, new_notes=None, removed_notes=None):
     """Export one channel's piano roll notes in a pattern (channel: name or global index),
     after removing removed_notes ({note, start}) and adding new_notes ({note, start,
     length, velocity}) if given. Returns {"notes", "removed", "warnings"}. Raises, with nothing
-    changed, if FL shows another channel's notes."""
+    changed, if FL shows another channel's notes. If ExportNotes isn't FL's last-run script, it's
+    run from FL's menu (while the mouse is allowed)."""
     require("focus")  # before any change, so a refusal leaves FL as it was
     prep = fl_request("prepare_piano_roll", channel=channel, pattern=pattern)
-    debug_trail = []
+    debug_trail, before = [], {}
 
     def step(action, want_open=None, timeout=1.5):
         """Send one piano roll step; FL applies it after the request returns, so poll for the result"""
@@ -296,13 +392,15 @@ def read_notes(channel, pattern=None, new_notes=None, removed_notes=None):
         if not caption.lower().startswith("piano roll"):
             raise FLStudioError(f"FL Studio's piano roll didn't get focus (focused window: {caption!r}). "
                                 f"Steps: {debug_trail}")
+        before.update(fl_request("undo_state"))
 
     warnings = []
     try:
         try:
             edits = {key: value for key, value in (("add_notes", new_notes), ("remove_notes", removed_notes)) if value}
-            state = run_export_notes(before_shortcut=open_piano_roll, window_warnings=warnings,
-                                     request={"expect": prep["expect"], **edits})
+            state = run_export_notes(
+                open_piano_roll, lambda answer, closed: export_notes_again(answer, closed, before, prep, warnings),
+                {"expect": prep["expect"], **edits}, warnings)
         except FLStudioError as e:
             raise FLStudioError(f"{e} Steps: {debug_trail}") if debug_trail and "Steps:" not in str(e) else e
         if state.get("wrong_channel"):
@@ -472,7 +570,7 @@ def get_notes(channel: str = "", pattern: str = "", out: str = "", file: str = "
     file: another song (as get_playlist): its saved notes; pattern needed, no channel = all:
     {channel: notes}.
     Read in the background from the song's file. Only with unsaved changes FL comes to the front
-    briefly, and ExportNotes must be FL's last-run piano roll script.
+    briefly (after an FL restart it also takes the mouse once, to start ExportNotes).
     """
     path = Path(out)
     if out and not path.is_absolute():

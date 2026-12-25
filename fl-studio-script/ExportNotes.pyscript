@@ -5,8 +5,8 @@ If the server's request includes "expect" and the open piano roll doesn't fit it
 reports that. If it includes "remove_notes" / "add_notes", applies those first. Then reads
 every note in the open piano roll and writes them as JSON to
 piano_roll_state.json next to this script. The MCP server's get_notes tool
-triggers it with Ctrl+Alt+Y ("Run last script again"), so run it once by hand
-first: piano roll menu > Tools > Scripting > ExportNotes.
+triggers it with Ctrl+Alt+Y ("Run last script again"), or from the piano roll's
+Tools menu if FL doesn't have it as the last script (it forgets when it restarts).
 
 The server writes export_request.json with a request id before triggering;
 the id is echoed back so the server can tell a fresh export from an old file.
