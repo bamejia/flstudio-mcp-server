@@ -27,7 +27,7 @@ from fl_bridge import (CC_TEMPO_LSB, CC_TEMPO_MSB, CC_TEMPO_REPLY_LSB, CC_TEMPO_
                        ensure_listener, fl_in_front, fl_install_dir, child_windows, click, cursor_kept,
                        fl_log, fl_main_window, fl_request, focus_kept, focus_window, foreground_class, hover, fl_top_window,
                        require_fl_in_front, fl_forms, fl_top_windows, open_in_fl, permissions, press_keys,
-                       require, run_export_notes,
+                       press_ctrl_alt_y, require, run_export_notes,
                        save_permissions, drag, monitor_rect, screen_grab,
                        screen_colors, send, tempo_replies, type_text, uncovered, window_dpi, window_rect,
                        window_title, mouse_parked, fl_is_in_front, ask_before_sound, stop_if_asked)
@@ -335,24 +335,28 @@ def pick_export_notes(warnings):
         finally:
             escape_menu()
 
-def export_notes_from_menu(answer, before, prep, warnings):
-    """Run ExportNotes from the piano roll's Tools menu, after its shortcut got no answer: FL forgot it
-    (it does when it restarts), or another script was the last one run, and the shortcut ran that.
-    answer: run_export_notes'; before: undo_state from before the shortcut; prep: prepare_piano_roll's
-    reply. Returns its output."""
+def export_notes_again(answer, closed, before, prep, warnings):
+    """Run ExportNotes after its shortcut got no answer: FL forgot it (it does when it restarts), or the
+    shortcut ran another script: the last one run, or the one now in its place (FL remembers the
+    last script by its position in the list, which moves when a script is added or removed).
+    answer, closed: run_export_notes'; before: undo_state from before the shortcut; prep:
+    prepare_piano_roll's reply. Returns its output, or None."""
     added = history_added(before)  # (FL replies once it's done with a slow script)
     state = answer(0)
     if state:
         return state
     changed = lambda: fl_request("step_notes", channel=prep["channel"]) != prep["expect"]
-    if added or changed():  # added is None if FL's history is full
+    undo_it = added or changed()  # added is None if FL's history is full
+    if undo_it:
         move_history(added or 1, undo=True)
         if changed():
-            raise FLStudioError("FL ran another piano roll script (the last one used) and its change couldn't be "
-                                f"undone: check the notes of {prep['channel_name']}.")
-        warnings.append("FL ran another piano roll script, the last one used (its change was undone). "
-                        "ExportNotes is the last one now.")
-    pick_export_notes(warnings)
+            raise FLStudioError("FL ran another piano roll script instead of ExportNotes, and its change couldn't "
+                                f"be undone: check the notes of {prep['channel_name']}.")
+        warnings.append("FL ran another piano roll script first; what it did was undone.")
+    if permissions()["mouse"]:
+        pick_export_notes(warnings)
+    elif not closed and not undo_it and fl_is_in_front():
+        press_ctrl_alt_y()  # in case FL missed it
     return answer(3.5)
 
 def read_notes(channel, pattern=None, new_notes=None, removed_notes=None):
@@ -391,13 +395,12 @@ def read_notes(channel, pattern=None, new_notes=None, removed_notes=None):
         before.update(fl_request("undo_state"))
 
     warnings = []
-    from_menu = ((lambda answer: export_notes_from_menu(answer, before, prep, warnings))
-                 if permissions()["mouse"] else None)
     try:
         try:
             edits = {key: value for key, value in (("add_notes", new_notes), ("remove_notes", removed_notes)) if value}
-            state = run_export_notes(before_shortcut=open_piano_roll, window_warnings=warnings,
-                                     request={"expect": prep["expect"], **edits}, from_menu=from_menu)
+            state = run_export_notes(
+                open_piano_roll, lambda answer, closed: export_notes_again(answer, closed, before, prep, warnings),
+                {"expect": prep["expect"], **edits}, warnings)
         except FLStudioError as e:
             raise FLStudioError(f"{e} Steps: {debug_trail}") if debug_trail and "Steps:" not in str(e) else e
         if state.get("wrong_channel"):

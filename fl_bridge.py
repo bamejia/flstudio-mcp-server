@@ -1128,17 +1128,16 @@ def fl_install_dir():
 
 SHORTCUT_WAIT = 1.5  # seconds ExportNotes gets to answer Ctrl+Alt+Y before something else is tried
 
-def run_export_notes(timeout=5.0, before_shortcut=None, window_warnings=None, request=None, from_menu=None):
+def run_export_notes(before_shortcut, otherwise, request, window_warnings):
     """Trigger ExportNotes in FL Studio's focused piano roll and return its output.
-    before_shortcut runs once FL Studio is on screen, right before Ctrl+Alt+Y.
-    Problems putting the windows back are appended to window_warnings.
-    request adds fields to export_request.json, e.g. {"add_notes": [...]}.
-    from_menu(answer) runs it another way when the shortcut gets no answer, and returns its output;
-    answer(seconds) is that output, or None if it doesn't come in time. Without it: a second press."""
-    if window_warnings is None:
-        window_warnings = []
+    before_shortcut() runs once FL Studio is on screen, right before Ctrl+Alt+Y.
+    otherwise(answer, closed) runs it another way when the shortcut gets no answer, and returns its
+    output or None. answer(seconds): that output, or None if it doesn't come in time; closed: whether
+    the shortcut opened another script's window (it's closed by then).
+    request: the fields for export_request.json, e.g. {"add_notes": [...]}.
+    Problems putting the windows back are appended to window_warnings."""
     request_id = f"{time.time():.6f}"
-    EXPORT_REQUEST_FILE.write_text(json.dumps({**(request or {}), "id": request_id}))
+    EXPORT_REQUEST_FILE.write_text(json.dumps({**request, "id": request_id}))
 
     def answer(seconds):
         deadline = time.time() + seconds
@@ -1156,27 +1155,25 @@ def run_export_notes(timeout=5.0, before_shortcut=None, window_warnings=None, re
 
     try:
         with fl_in_front(window_warnings):
-            if before_shortcut:
-                before_shortcut()
-                time.sleep(0.1)
+            before_shortcut()
+            time.sleep(0.1)
             front = user32.GetForegroundWindow()
             press_ctrl_alt_y()
             state = answer(SHORTCUT_WAIT)
-            if not state and from_menu:
-                for _ in range(3):  # the window of another script, if that ran instead
-                    if user32.GetForegroundWindow() == front:
+            if not state:
+                closed = False
+                for _ in range(3):
+                    if user32.GetForegroundWindow() == front or not fl_is_in_front():
                         break
                     press_keys(VK_ESCAPE)
+                    closed = True
                     time.sleep(0.3)
-                state = from_menu(answer)
-            elif not state:
-                press_ctrl_alt_y()
-                state = answer(timeout - SHORTCUT_WAIT)
+                state = otherwise(answer, closed)
             if not state:
                 raise FLStudioError("ExportNotes didn't respond. Run it once from the piano roll's Tools menu (the "
                                     "wrench, under Scripts) so it becomes FL's last-run script, then try again."
-                                    + ("" if from_menu else " With the mouse allowed (set_permissions, only once the "
-                                       "user says so) the tools do that themselves."))
+                                    + ("" if permissions()["mouse"] else " With the mouse allowed (set_permissions, "
+                                       "only once the user says so) the tools do that themselves."))
             return state
     finally:
         # Remove the request so running ExportNotes by hand later can't apply it again
