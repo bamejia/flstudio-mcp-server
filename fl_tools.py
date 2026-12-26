@@ -331,7 +331,7 @@ def pick_export_notes(warnings):
                 raise FLStudioError(f"Couldn't tell which script in FL's menu is ExportNotes (files: {names}; widths "
                                     f"of the names in the menu: {[round(width) for width in widths if width]}).")
             click(left + (SCRIPT_X + 20) * scale, top + (SCRIPT_ROW + row * MENU_ROW_EXACT) * scale)
-            wait_for(popups, lambda open_menus: not open_menus, 1.5)
+            menus_closed()
         finally:
             escape_menu()
 
@@ -1378,7 +1378,8 @@ def zoom_view(steps):
     time.sleep(0.6)
 
 def scroll_view(bar):
-    """Scroll the playlist so a bar (1 = song start) is at its left edge; FL animates it too"""
+    """Scroll the playlist so a bar (1 = song start) is at its left edge; FL animates it too. FL
+    scrolls by bars as long as the song's first settings say (ppb), whatever the time signatures."""
     view_log(f"scroll to bar {bar}")
     fl_request("playlist_view", bar=bar)
     time.sleep(0.5)
@@ -1436,13 +1437,13 @@ class PlaylistMouse:
             self.exits.enter_context(fl_in_front(self.warnings))
             self.exits.enter_context(cursor_kept())
             self.bars = song_bars()
-            # The target bar a bar in from the left edge, the target track at the top
-            left = max(1, self.bars.number(self.ticks) - 1)
-            view = fl_request("playlist_view", bar=left, track=self.track, pattern=self.pattern)
+            view = fl_request("playlist_view", track=self.track, pattern=self.pattern)  # scrolls the track into view
             self.exits.callback(fl_request, "playlist_view", bar=view["vis_bar"], pattern=view["pattern"])
+            self.ppq, self.ppb = view["ppq"], view["ppb"]
+            # The time a bar in from the left edge (scroll_view's bars)
+            fl_request("playlist_view", bar=max(1, self.ticks // self.ppb))
             fl_request("set_playlist_track", track=self.track, name=ROW_TOKEN)
             self.exits.callback(self.restore_name)
-            self.ppq, self.ppb = view["ppq"], view["ppb"]
             self.form, self.grid, self.names_x = playlist_layout()
             view_log(f"start: track {self.track}, {self.ticks} ticks, the user's bar {view['vis_bar']}, grid {self.grid}, "
                      f"bars {self.bars.changes}")
@@ -1595,7 +1596,7 @@ class PlaylistMouse:
                 close_boxes()
                 menu = self.snap_menu()[0]
                 click((menu[0] + menu[2]) // 2, menu[1] + middle)
-                closed = not wait_for(popups, lambda p: not p, 1.5)
+                closed = menus_closed()
             except FLStudioError:
                 closed = False
             if not closed:
@@ -1605,7 +1606,7 @@ class PlaylistMouse:
         time.sleep(0.05)
         menu_keys(["down"] * mode)  # the items after Main: Line, Cell, (none), 1/6 step, ... in midi.Snap_* order
         press_keys(VK_RETURN)
-        wait_for(popups, lambda p: not p, 1.5)
+        menus_closed()
         self.exits.callback(put_back)
         now = self.snap_menu()[2]
         close_boxes()
@@ -1654,16 +1655,16 @@ class PlaylistMouse:
         return x
 
     def bar_left(self, ticks):
-        """The bar to put at the grid's left edge so a time shows, the bar before its own when
-        both fit; None where a bar is wider than the grid"""
+        """The bar (0 = the song's first) to put at the grid's left edge so a time shows, the bar
+        before its own when both fit; None where a bar is wider than the grid"""
         span = (self.grid[2] - self.grid[0]) / self.x_ticks[2]  # ticks the grid shows
         margin = max(6 / self.x_ticks[2], span * 0.05)
-        bar = self.bars.number(ticks)
+        bar = ticks // self.ppb
         # Zoomed far out the margin can span bars: then a bar further left keeps the time clear of it
-        for left in (min(bar - 1, self.bars.number(max(ticks - margin, 0))), bar):
-            if left >= 1 and margin <= ticks - self.bars.span(left)[0] <= span - margin:
+        for left in (min(bar - 1, int((ticks - margin) // self.ppb)), bar):
+            if left >= 0 and left * self.ppb + margin <= ticks <= left * self.ppb + span - margin:
                 return left
-        return 1 if ticks < margin else None
+        return 0 if ticks < margin else None
 
     def scroll_to(self, ticks):
         """Scroll so a time shows, by whole bars (FL's API); where a bar is wider than the grid,
@@ -1677,7 +1678,7 @@ class PlaylistMouse:
             left = self.bar_left(ticks)
         if left is None:
             return self.scroll_fine(ticks)
-        scroll_view(left)
+        scroll_view(left + 1)
         self.per_tick()
 
     def scroll_fine(self, ticks):
@@ -1686,8 +1687,8 @@ class PlaylistMouse:
         width, now = self.grid[2] - self.grid[0], self.x_ticks[2]
 
         def nearest(span):  # (the bar to put at the left edge, how far the middle is then from the time)
-            left = round(self.bars.position(max(ticks - span / 2, 0)))
-            return left, abs(ticks - self.bars.span(left)[0] - span / 2)
+            left = max(0, round((ticks - span / 2) / self.ppb))
+            return left, abs(ticks - left * self.ppb - span / 2)
         span = width / now  # ticks the grid shows now
         # Zoom steps after which a whole-bar scroll puts the view's middle within 30% of a grid of the
         # time, so zooming back in (about the middle) shows it
@@ -1698,7 +1699,7 @@ class PlaylistMouse:
         self.zoom(-steps)
         out = self.per_tick()
         taken = round(math.log(now / out, ZOOM_STEP))  # FL may zoom out less (where the whole song fits)
-        scroll_view(nearest(width / out)[0])
+        scroll_view(nearest(width / out)[0] + 1)
         if taken:
             self.zoom(taken)
         after = self.per_tick()
@@ -1717,7 +1718,7 @@ class PlaylistMouse:
             x0, t0, _ = self.x_ticks
             if t0 + (self.grid[0] - x0) / per_tick >= room:  # the ticks at the view's left edge
                 return
-        scroll_view(math.ceil(self.bars.position(room)))
+        scroll_view(math.ceil(room / self.ppb) + 1)
 
     def zoom(self, steps):
         """zoom_view, keeping the zoom from before the first one and the steps not yet read on
@@ -1792,6 +1793,18 @@ class PlaylistMouse:
                 self.restore_name()
         return self.row_y
 
+    def row_again(self):
+        """row() after something that can scroll the tracks a little (FL shows a clip it makes):
+        finds the row again if its top edge isn't where it was"""
+        top, _ = self.row()
+        if [track_hint(self.stable_hint(self.names_x, y))[0] == self.name for y in (top - 1, top)] != [False, True]:
+            view_log(f"the tracks moved: finding track {self.track}'s row again")
+            del self.row_y
+            fl_request("playlist_view", track=self.track)
+            time.sleep(0.5)  # FL animates it
+            fl_request("set_playlist_track", track=self.track, name=ROW_TOKEN)
+        return self.row()
+
     def token_y(self):
         """A y in the target track's row (scan the names column down for the token); sets
         self.mode from the hint there (track_hint)"""
@@ -1842,13 +1855,14 @@ class PlaylistMouse:
 
     def clip_at(self, x, y):
         """(start, length) in ticks of the clip FL's hint names at (x, y), or None. Over a clip
-        the hint is "start for length", e.g. "3:06:00 for 2:00:00" (a length counts from 0)."""
+        the hint is "start for length", e.g. "3:06:00 for 2:00:00". FL writes a length as the time
+        that far from the song start, counted from 0, whatever the time signatures at the clip."""
         text = self.checked(x, y)
         if " for " not in text:
             return None
         start, length = text.split(" for ", 1)
         bars, steps, ticks = (int(n) for n in length.split(":"))
-        return hint_ticks(start, self.ppq, self.bars), bars * self.ppb + steps * self.ppq // 4 + ticks
+        return hint_ticks(start, self.ppq, self.bars), self.bars.span(bars + 1)[0] + steps * self.ppq // 4 + ticks
 
 def clip_ticks(bar, ppq, bars):
     """Ticks from the song start of a 1-based bar given in whole beats"""
@@ -2587,6 +2601,11 @@ CHECK_CURVES = True  # tests turn it off to look at what FL drew
 def popups():
     return fl_top_windows("TQuickPopupMenuWindow")
 
+def menus_closed():
+    """Wait until no FL menu is open; False if one stays open. A menu fades out after a choice in it:
+    at once, but in about 3 s while the monitors are off."""
+    return not wait_for(popups, lambda menus: not menus, 5)
+
 UNDO_MARKER = "MCP automation clip"  # a named undo point before the tool's first change
 
 UNDO_CAP = 100  # entries FL's undo history keeps
@@ -2687,7 +2706,7 @@ def last_tweaked_item(row):
         raise FLStudioError("FL's Last tweaked menu didn't open.")
     left, top, _, _ = window_rect(sub[0])
     click(left + 60 * scale, top + row * scale)
-    if wait_for(popups, lambda p: not p, 1.5):
+    if not menus_closed():
         raise FLStudioError("FL's Last tweaked menu stayed open.")
 
 RACK_FILTER = "Channel display filter"  # the channel rack caption's filter menu (its hint)
@@ -2741,7 +2760,7 @@ def rack_filter_back(before, created=None):
                     close_boxes()
                     continue
                 click(menu[0] + MENU_ITEM_X * scale, menu[1] + round(row * scale))
-                if wait_for(popups, lambda p: not p, 1):
+                if not menus_closed():
                     close_boxes()
                 if wait_for(same, bool, 1):
                     break
@@ -2775,7 +2794,7 @@ def insert_playlist_track(after, ticks, warnings=None):
         time.sleep(0.1)
         menu_keys(["up"] * 4)  # Move down, ..., Insert one
         press_keys(VK_RETURN)
-        wait_for(popups, lambda p: not p, 1.5)
+        menus_closed()
     # The insert adds one undo entry; a full history can't count it, so FL's hint names the newest
     added = history_added(before)
     if added is None:
@@ -2943,6 +2962,8 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
             # Bring it down to the track: it went on the first track free over its range
             fl_request("playlist_view")  # the playlist takes the keys
             view.__dict__.pop("x_ticks", None)  # in case the view moved
+            top, bottom = view.row_again()
+            head_y = top + round(3 * scale)
             head_x = x_at(start + min(end_ticks - start, ppq) // 2)
             press_keys(VK_SHIFT, VK_C)
             time.sleep(0.15)
@@ -2986,7 +3007,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                 time.sleep(0.1)
                 menu_keys(["down"] * (CURVES.index(curve) + 1))
                 press_keys(VK_RETURN)
-                if wait_for(popups, lambda p: not p, 1.5):
+                if not menus_closed():
                     raise FLStudioError(f"The point's menu stayed open setting point {k}'s curve.")
 
             def handle_y(k, x, guess):
@@ -3079,7 +3100,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                     time.sleep(0.1)
                     menu_keys(["up"])
                     press_keys(VK_RETURN)
-                    if wait_for(popups, lambda p: not p, 1.5):
+                    if not menus_closed():
                         raise FLStudioError("The point's menu stayed open pasting its value.")
                     pasted.add(k)
                 shown = view.stable_hint(x, y_of(value))
@@ -3607,7 +3628,7 @@ def escape_menu():
     """Close an FL popup menu that FL's API can't close (Esc), then any other (close_boxes)"""
     if popups() and fl_is_in_front():
         press_keys(VK_ESCAPE)
-        wait_for(popups, lambda p: not p, 1.0)
+        menus_closed()
     close_boxes()
 
 def mixer_form(name):
@@ -3717,7 +3738,7 @@ def pick_sidechain_route(x, y, done):
     except BaseException:
         close_boxes()
         raise
-    if wait_for(popups, lambda p: not p, 1.5):
+    if not menus_closed():
         close_boxes()
 
 def route_sidechain(s, d, routes, exits, warnings, done):
@@ -3864,7 +3885,7 @@ def pick_input(form, clear, x, y, row_for, done):
         pick = row_for(rows - 1)
         done["sure"] = False  # (FL's undo steps for the input aren't known)
         click((left + right) // 2, top + INPUT_MENU_EDGE * scale + (pick + 0.5) * row)
-        if wait_for(popups, lambda p: not p, 1.0):
+        if not menus_closed():
             raise FLStudioError("The Limiter's SIDECHAIN menu didn't close.")
     except BaseException:
         escape_menu()
@@ -4156,7 +4177,7 @@ def link_on_track(before, track, links, seen, warnings=None):
                 menu_keys(["down"] * (unlinked.index(before["index"]) + 1))
                 pressed = True
                 press_keys(VK_RETURN)
-                wait_for(popups, lambda p: not p, 1.5)
+                menus_closed()
                 if wait_for(lambda: fl_top_window("TMsgForm"), bool, 0.5):
                     press_keys(VK_ESCAPE)
                     wait_for(lambda: fl_top_window("TMsgForm"), lambda box: not box, 1.5)
@@ -4303,7 +4324,7 @@ def instrument_track(channel: str | list[str], action: str = "", track: str | li
                         raise FLStudioError(f"Couldn't reach the instrument track item in {before['name']}'s "
                                             "channel menu; nothing changed.")
                     press_keys(VK_RETURN)
-                    wait_for(popups, lambda p: not p, 1.5)
+                    menus_closed()
                 after = wait_for(lambda: fl_request("instrument_link", channel=before["index"]),
                                  lambda a: a["playlist_tracks"] != before["playlist_tracks"], 2.0)
                 added = [t for t in after["playlist_tracks"] if t not in before["playlist_tracks"]]

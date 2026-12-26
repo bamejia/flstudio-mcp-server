@@ -988,7 +988,7 @@ def req_tweak(param, value, channel=None, track=None, slot=None, restore=False):
 
 def req_playlist_view(bar=None, track=None, snap=None, pattern=None, zoom=None):
     """Show and focus the playlist; zoom it in (zoom > 0) or out (< 0) by that many of FL's
-    steps; scroll so bar is at its left edge and track at the top, set the snap (midi.Snap_*)
+    steps; scroll so bar is at its left edge and track shows, set the snap (midi.Snap_*)
     and the active pattern (the draw tool's clip). Returns what to put back and the timing facts."""
     before = {"vis_bar": playlist.getVisTimeBar(), "snap": ui.getSnapMode(), "pattern": patterns.patternNumber()}
     ui.showWindow(midi.widPlaylist)
