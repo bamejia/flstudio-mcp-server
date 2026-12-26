@@ -2249,6 +2249,10 @@ class ArrangementMenu:
         if not popup:
             raise FLStudioError("The Current Arrangement menu didn't open.")
         time.sleep(0.1)  # drawn
+        return wait_for(lambda: self.read(popup), bool, 1)  # (again while it's not all drawn)
+
+    def read(self, popup):
+        """open's answer, from the open menu's colors"""
         left, top, _, bottom = window_rect(popup)
         scale = window_dpi(popup) / 96
         runs = [run for run in color_runs(screen_colors(left + round(3 * scale), range(top, bottom)))
@@ -3454,19 +3458,24 @@ def effect_names(index):
 
 def channel_on_track(index, selected, warnings):
     """A channel on mixer track index (the selected one first) for FL's browser to load an
-    effect through, and the track to route it back to when none was on it (then the
-    selected channel is routed there for the moment)"""
+    effect through, and the track to route it back to when none was on it: then one (the
+    selected one first) is routed there for the moment. Never an instrument track's channel: FL
+    moves its mixer track's effects along with it, so the new one would leave with it too."""
     on_track = fl_request("channels_on", track=index)
     if on_track:
         return (selected if selected in on_track else on_track[0]), None
-    try:
-        info = fl_request("get_channel", channel=selected, fields=["info"])
-    except FLStudioError as error:
-        raise FLStudioError(f"FL's browser loads effects through a selected channel, and there's none to use: {error}") from error
-    fl_request("set_channel", channel=selected, mixer_track=index)
-    warnings.append(f"No channel was on mixer track {index}, so {info['name']} was routed there for the "
+    plain = sorted((link for link in fl_request("instrument_link") if not linked(link)),
+                   key=lambda link: link["index"] != selected)
+    channel = next((link for link in plain if fl_request("get_channel", channel=link["index"], fields=["info"])["type"]
+                    != "AutoClip"), None)
+    if channel is None:
+        raise FLStudioError(f"FL's browser loads effects through a channel on the mixer track; {index} has none, and "
+                            "no channel can be routed there for the moment (instrument tracks would take the effect "
+                            "along): add a channel that isn't one.")
+    fl_request("set_channel", channel=channel["index"], mixer_track=index)
+    warnings.append(f"No channel was on mixer track {index}, so {channel['name']} was routed there for the "
                     "moment (FL's browser loads onto the selected channel's track): 3 undo steps.")
-    return selected, info["mixer_track"]
+    return channel["index"], channel["mixer_track"]
 
 def replace_effect(index, slot, same, warnings):
     """Load the browser's selected effect over a mixer slot's (FL in front, the browser at the
@@ -3527,8 +3536,8 @@ def add_effect(plugin: str, track: str, slot: int | None = None):
     (folders passed are closed); FL then comes to the front for about a second to load it
     (longer if it must reread its browser for a new plugin), first closing every open mixer
     effect window (about half a second each).
-    Adding selects a channel on that mixer track for a moment; with none there, one is routed
-    there and back (3 undo steps).
+    Adding selects a channel on that mixer track for a moment; with none there, one that isn't an
+    instrument track is routed there and back (3 undo steps).
     """
     parts, _ = find_preset(plugin, "Effects")
     if not plugin_database_dirs()[0].joinpath(*parts).exists():
@@ -4132,6 +4141,11 @@ def restore_names(links, mixer_looks=()):
         if now[1] != look[1]:
             fl_request("set_mixer_track", track=t, color=look[1])
 
+def restore_default_name(index, name):
+    """Give a channel FL's default name back ("" does), unless that isn't the name it had"""
+    if fl_request("set_channel", channel=index, name="")["name"] != name:
+        fl_request("set_channel", channel=index, name=name)
+
 def route_to_free_mixer_track(index):
     """Route a channel to the first free insert (request free_mixer_track); one undo step"""
     free = fl_request("free_mixer_track")
@@ -4270,7 +4284,7 @@ def instrument_track(channel: str | list[str], action: str = "", track: str | li
         raise ValueError(f"Give one track per channel ({len(names)} channels, {len(tracks)} tracks).")
     links, mixer_looks = fl_request("instrument_link"), fl_request("mixer_looks")
     start = fl_request("undo_state")
-    warnings, done, steps, result, seen = [], 0, 0, {}, {}
+    warnings, done, steps, result, seen, named = [], 0, 0, {}, {}, []
     with fl_in_front(warnings), cursor_kept():
         previous = None
         try:
@@ -4309,7 +4323,17 @@ def instrument_track(channel: str | list[str], action: str = "", track: str | li
                         clear(x, y)
                         hover(x, y)
                         return fl_request("hint")["hint"]
-                    x, y = channel_button(before["name"], hint, rows, scale)
+                    # Where nothing has a hint FL keeps the last one, maybe the channel's name: make
+                    # it the filter button's
+                    left, top, _, _ = window_rect(rack)
+                    hint(left + RACK_FILTER_SPOT[0] * scale, top + RACK_FILTER_SPOT[1] * scale)
+                    try:
+                        x, y = channel_button(before["name"], hint, rows, scale)
+                    except FLStudioError:
+                        # A channel with FL's default name has an empty hint until it's given that name
+                        fl_request("set_channel", channel=before["index"], name=before["name"])
+                        named.append(before)
+                        x, y = channel_button(before["name"], hint, rows, scale)
                     click(x, y, "right")
                     menu = wait_for(popups, bool, 1.5)
                     if len(menu) != 1:
@@ -4319,8 +4343,9 @@ def instrument_track(channel: str | list[str], action: str = "", track: str | li
                     menu_keys(["right", "up"])
                     # The lit row must be the left column's last (Delete... sits above it)
                     left, top, _, bottom = window_rect(menu[0])
-                    lit, plain = screen_colors(left + 8 * scale, (bottom - 12 * scale, top + 34 * scale))
-                    if close_color(lit, plain):
+                    spots = (bottom - 12 * scale, top + 34 * scale)
+                    if close_color(*wait_for(lambda: screen_colors(left + 8 * scale, spots),
+                                             lambda colors: not close_color(*colors), 1)):  # FL may draw it late
                         raise FLStudioError(f"Couldn't reach the instrument track item in {before['name']}'s "
                                             "channel menu; nothing changed.")
                     press_keys(VK_RETURN)
@@ -4353,6 +4378,8 @@ def instrument_track(channel: str | list[str], action: str = "", track: str | li
                 raise FLStudioError(f"{e} Undid the {done} channel(s) changed before it.") from e
             raise
         finally:
+            for link in named:
+                restore_default_name(link["index"], link["name"])
             if previous is not None and previous["channel"] >= 0:
                 fl_request("select", channel=previous["channel"])
     return with_warnings(result, warnings)
