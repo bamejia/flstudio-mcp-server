@@ -6,6 +6,7 @@
 # Each REQUEST_HANDLERS entry takes the request's args as keyword arguments and
 # returns JSON-serializable data.
 
+import bisect
 import builtins
 import importlib
 import math
@@ -1008,6 +1009,33 @@ def req_playlist_view(bar=None, track=None, snap=None, pattern=None, zoom=None):
             patterns.jumpToPattern(found[0])
     return dict(before, ppq=general.getRecPPQ(), ppb=general.getRecPPB())
 
+LONGEST_BAR = 256  # in beats, longer than any time signature's
+BARS_CHECKED = 1000  # at least: signatures can change after the last clip too
+
+def req_song_bars():
+    """[[first tick, its bar, ticks a bar], ...] for the song's start and each change of the bars'
+    length. No API lists the time signature changes and general.getRecPPB ignores them; FL's text
+    for a time follows them, so this finds each bar's end in it."""
+    import arrangement
+
+    def bar_at(tick):
+        return int(arrangement.currentTimeHint(1, tick).split(":")[0])  # "bar:step:tick"; 1: song mode
+
+    start, bar, length = 0, 1, general.getRecPPB()
+    changes = [[start, bar, length]]
+    longest = LONGEST_BAR * general.getRecPPQ()
+    song_end = transport.getSongLength(SONGLENGTH_ABSTICKS)
+    while start <= song_end or bar <= BARS_CHECKED:
+        if (bar_at(start + length - 1), bar_at(start + length)) != (bar, bar + 1):
+            length = bisect.bisect_right(range(longest), bar, key=lambda tick: bar_at(start + tick))
+            if length == longest:
+                break  # FL counts no further
+            if changes[-1][0] == start:
+                changes.pop()
+            changes.append([start, bar, length])
+        start, bar = start + length, bar + 1
+    return changes
+
 ARRANGEMENT_HINT = "Current playlist arrangement: "
 
 def req_arrangement_jog(step):
@@ -1028,6 +1056,7 @@ def req_hint():
 REQUEST_HANDLERS = {
     "rack_group": req_rack_group,
     "playlist_view": req_playlist_view,
+    "song_bars": req_song_bars,
     "hint": req_hint,
     "arrangement_jog": req_arrangement_jog,
     "api_names": req_api_names,

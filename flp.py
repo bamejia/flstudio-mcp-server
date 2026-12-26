@@ -78,6 +78,33 @@ class Note(NamedTuple):
     muted: bool
 
 
+class Bars:
+    """How FL counts the playlist's bars: each time signature change starts a new bar, and ends the
+    one before it early if it's inside it"""
+
+    def __init__(self, changes):
+        """changes: [(first tick, its bar, ticks a bar)] for the song's start and each change, in order"""
+        self.changes = changes
+
+    def number(self, tick):
+        """The bar a tick is in (1 = song start)"""
+        first, bar, length = self.changes[bisect.bisect_right(self.changes, tick, key=lambda c: c[0]) - 1]
+        return bar + int((tick - first) // length)
+
+    def span(self, bar):
+        """(a bar's first tick, the ticks in it)"""
+        i = bisect.bisect_right(self.changes, bar, key=lambda c: c[1])
+        first, number, length = self.changes[i - 1]
+        start = first + (bar - number) * length
+        return start, min(length, self.changes[i][0] - start) if i < len(self.changes) else length
+
+    def position(self, tick):
+        """The bar a tick is in, with decimals for the part of that bar before it"""
+        bar = self.number(tick)
+        start, length = self.span(bar)
+        return bar + (tick - start) / length
+
+
 @dataclass
 class Marker:
     tick: int
@@ -126,14 +153,13 @@ class Project:
         found = [(0, 1, self.beats, self.unit)]
         for marker in sorted(arrangement.markers, key=lambda m: m.tick):
             if marker.changes_signature:
-                bar = math.ceil(round(self.bar(marker.tick, found), 6))
+                bar = math.ceil(self.bars(found).position(marker.tick))
                 found.append((marker.tick, bar, marker.beats, marker.unit))
         return found
 
-    def bar(self, tick, signatures):
-        """The bar a tick is in (1 = song start), with decimals for the part of the bar before it"""
-        first, bar, beats, unit = signatures[bisect.bisect_right(signatures, tick, key=lambda s: s[0]) - 1]
-        return bar + (tick - first) / (self.ppq * 4 * beats / unit)
+    def bars(self, signatures):
+        """The Bars that time signatures (as signatures() gives them) make"""
+        return Bars([(first, bar, self.ppq * 4 * beats // unit) for first, bar, beats, unit in signatures])
 
 
 def events(data, position):
