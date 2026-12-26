@@ -6,10 +6,12 @@
 # Each REQUEST_HANDLERS entry takes the request's args as keyword arguments and
 # returns JSON-serializable data.
 
+import bisect
 import builtins
 import importlib
 import math
 import os
+import re
 import sys
 
 import channels
@@ -83,8 +85,11 @@ def no_match(kind, query, names, matches):
                       + (f" (+{len(names) - 10} more)" if len(names) > 10 else ""))
 
 def find_patterns(pattern):
-    """Pattern numbers matching a pattern number, or a name or its start (case-insensitive).
-    Several patterns may share a name, but a start must not fit different names."""
+    """Pattern numbers matching a pattern number, or a name or its start (case-insensitive);
+    without one, the active pattern. Several patterns may share a name, but a start must not
+    fit different names."""
+    if pattern in (None, ""):
+        return [patterns.patternNumber()]
     used = used_patterns()
     if isinstance(pattern, int) or str(pattern).strip().isdigit():
         number = int(pattern)
@@ -96,6 +101,16 @@ def find_patterns(pattern):
     if not matches or len({names[i].lower() for i in matches}) > 1:
         raise no_match("pattern", pattern, names, matches)
     return [used[i] for i in matches]
+
+def find_pattern(pattern):
+    """The one pattern that fits, as find_patterns; an int is taken as it is (one the server puts
+    back can be empty)"""
+    if isinstance(pattern, int):
+        return pattern
+    found = find_patterns(pattern)
+    if len(found) > 1:
+        raise ValueError(f"Patterns {found} are all named {pattern!r}: use a number")
+    return found[0]
 
 def find_channel(name):
     """Global channel index for a channel name or its start (case-insensitive), or a global
@@ -197,46 +212,47 @@ def req_get_plugin_params(channel=None, name_filter="", limit=200, track=None, s
     return {"plugin": plugins.getPluginName(plugin[0], plugin[1], False, plugin[2]),
             "param_count": count, "returned": len(params), "params": params}
 
+def req_step_notes(channel):
+    """What a channel's piano roll must hold in the active pattern: the pattern's length in
+    steps, and for each step where notes start (muted ones don't count) [step, MIDI number
+    of a note sounding there]"""
+    step_count = pattern_steps(patterns.patternNumber())
+    return {"steps": step_count, "notes": [[s, channels.getCurrentStepParam(channel, s, midi.pPitch, True)]
+                                           for s in range(step_count) if channels.getGridBit(channel, s, True)]}
+
 def req_prepare_piano_roll(channel, pattern=None):
     """
     Select the pattern and channel whose notes the server is about to export.
-    The piano roll itself is opened later by focus_piano_roll, once FL Studio is
-    in front. Returns the channel's step positions (the server's cross-check that
-    the right channel was exported) and the selection to restore afterwards.
+    The piano roll itself is opened later by piano_roll_step, once FL Studio is
+    in front. Returns what the channel's piano roll must hold (ExportNotes checks it)
+    and the selection to restore afterwards.
     """
     c = find_channel(channel)
-    p = find_patterns(pattern)[0] if pattern not in (None, "") else patterns.patternNumber()
+    p = find_patterns(pattern)[0]
     restore = {"pattern": patterns.patternNumber(), "channel": channels.selectedChannel(False, 0, True)}
     if p != patterns.patternNumber():
         patterns.jumpToPattern(p)
     channels.selectOneChannel(c, True)
-    step_count = pattern_steps(p)
     return {"pattern": p, "pattern_name": patterns.getPatternName(p), "channel": c,
-            "channel_name": channels.getChannelName(c, True),
-            "steps_on": [s for s in range(step_count) if channels.getGridBit(c, s, True)],
+            "channel_name": channels.getChannelName(c, True), "expect": req_step_notes(c),
             "restore": restore}
 
-def req_piano_roll_step(action):
+def req_piano_roll_step(action, channel=None):
     """
-    One step of opening the selected channel's piano roll, driven by the server
-    once FL Studio is in front. showWindow alone keeps whatever channel the piano
-    roll last showed; closing it and reopening it with F7 (FPT_F7) switches it to
-    the selected channel. FL applies window changes only after a request returns,
-    so the server sends each step separately and checks the state in between.
-      "show"  - open the piano roll (as it is)
-      "hide"  - close it
-      "f7"    - toggle it like the F7 key (reopens it on the selected channel)
+    One step of opening a channel's piano roll, driven by the server once FL Studio
+    is in front. FL applies window changes only after a request returns, so the
+    server sends each step separately and checks the state in between.
+      "hide"  - close the piano roll
+      "open"  - open it on the channel (closes it instead if it's open on that channel)
       "focus" - make it FL's focused window
       "state" - change nothing
     Returns whether it's open and the focused window caption (FL's piano roll
     caption is just "Piano roll -", without the channel name).
     """
-    if action == "show":
-        ui.showWindow(midi.widPianoRoll)
-    elif action == "hide":
+    if action == "hide":
         ui.hideWindow(midi.widPianoRoll)
-    elif action == "f7":
-        transport.globalTransport(midi.FPT_F7, 1)
+    elif action == "open":
+        ui.openEventEditor(channels.getRecEventId(channel, True) + midi.REC_Chan_PianoRoll, midi.EE_PR)
     elif action == "focus":
         ui.setFocused(midi.widPianoRoll)
     elif action != "state":
@@ -345,17 +361,19 @@ def effect_caption(t, name):
     instrument's window with the same name and mixer track has the same caption)"""
     return f"{name}\ue5a0 ({mixer.getTrackName(t)})\ue5ff"
 
+CAPTION_TAG = re.compile(" ?\ue5a0[^\ue5a0\ue5ff]*\ue5ff(?=\ue5a0)")  # e.g. "TRIAL VERSION", before the track's name
+
 def req_effect_windows(captions):
     """[track, slot, caption] of the mixer effects whose window caption (effect_caption) is one
     of these (FL's open plugin windows)"""
-    captions = set(captions)
+    shown = {CAPTION_TAG.sub("", caption): caption for caption in captions}
     found = []
     for t in range(last_mixer_track() + 1):
         for s in range(MIXER_SLOTS):
             if plugins.isValid(t, s):
                 caption = effect_caption(t, plugins.getPluginName(t, s, True))
-                if caption in captions:
-                    found.append([t, s, caption])
+                if caption in shown:
+                    found.append([t, s, shown[caption]])
     return found
 
 def req_effect_caption(track, slot=None, name=None):
@@ -918,6 +936,23 @@ def req_save():
     """Save the project over its own file, as Ctrl+S"""
     transport.globalTransport(midi.FPT_Save, 1)
 
+def req_piano_roll_aside(focus=None):
+    """Hide the piano roll: FL's time selection functions and its jump to a marker mean the piano roll's
+    own selection while it's open and had the focus last, else the playlist's. Returns the number of FL's
+    focused window, None if the piano roll wasn't open. With that number, one call shows it again (on
+    the selected channel) and a second one, once FL has done that, puts the focus back."""
+    if focus is not None:
+        if not ui.getVisible(midi.widPianoRoll):
+            ui.showWindow(midi.widPianoRoll)
+        elif ui.getVisible(focus):  # (focusing a hidden window crashes FL)
+            ui.setFocused(focus)
+        return None
+    if not ui.getVisible(midi.widPianoRoll):
+        return None
+    focus = next((w for w in WINDOWS.values() if ui.getFocused(w)), midi.widPianoRoll)
+    ui.hideWindow(midi.widPianoRoll)
+    return focus
+
 def req_song_state():
     """Song-mode facts for the playlist: song length, time selection, performance mode"""
     import arrangement
@@ -929,7 +964,8 @@ def req_song_state():
     return state
 
 def req_time_selection(start=None, end=None):
-    """Sets the playlist's time selection in beats (none given: clears it); returns it"""
+    """Sets the playlist's time selection in beats (none given: clears it); returns it (see
+    req_piano_roll_aside)"""
     import arrangement
     ppq = general.getRecPPQ()
     if start is None:
@@ -937,6 +973,85 @@ def req_time_selection(start=None, end=None):
     else:
         arrangement.selectionSet(round(start * ppq), round(end * ppq))
     return [arrangement.selectionStart() / ppq, arrangement.selectionEnd() / ppq]
+
+def req_song_view(mode=None, selection=None, pattern=None, tick=None, mixer_track=None):
+    """Set what FL's export window takes over: the play mode ("pattern"/"song"), the playlist's time
+    selection ([start, end] ticks; [] for none) and the current pattern (its number, or name or its
+    start); and what an export can change: the playhead and the current mixer track. Returns them as
+    they were, to put back with another call. The piano roll must not be open (req_piano_roll_aside)."""
+    import arrangement
+    number = None if pattern is None else find_pattern(pattern)
+    song = transport.getLoopMode() == 1
+    ends = [arrangement.selectionStart(), arrangement.selectionEnd()]
+    before = {"mode": "song" if song else "pattern", "selection": ends if 0 <= ends[0] < ends[1] else [],
+              "pattern": patterns.patternNumber(), "tick": transport.getSongPos(SONGLENGTH_ABSTICKS),
+              "mixer_track": mixer.trackNumber()}
+    if mode is not None and song != (mode == "song"):
+        transport.setLoopMode()
+    if number is not None:
+        req_restore_selection(number, channels.selectedChannel(True, 0, True))  # (a jump can select another channel)
+    if selection is not None:
+        arrangement.selectionClear()  # after an export, FL keeps the playhead inside the selection it exported
+    if tick is not None:
+        transport.setSongPos(tick, SONGLENGTH_ABSTICKS)
+    if selection:
+        arrangement.selectionSet(*selection)
+    if mixer_track not in (None, before["mixer_track"]):
+        mixer.setTrackNumber(mixer_track, getattr(midi, "curfxScrollToMakeVisible", 1))
+    return before
+
+def req_export_seconds():
+    """About how long what FL would export now is: the pattern, the time selection or the song"""
+    if transport.getLoopMode() != 1:
+        return pattern_beats(patterns.patternNumber()) * 60 / (mixer.getCurrentTempo() / 1000)
+    seconds, ticks = transport.getSongLength(midi.SONGLENGTH_MS) / 1000, transport.getSongLength(SONGLENGTH_ABSTICKS)
+    selection = req_song_view()["selection"]
+    if selection and ticks:
+        seconds *= max(0, min(selection[1], ticks) - selection[0]) / ticks
+    return seconds
+
+def req_focus_any(show=None):
+    """Focus one of FL's windows that lets FL's own shortcuts through (Ctrl+R: export): the first of
+    these that shows, else the channel rack, shown for it. Returns whether that was so; show=False
+    hides the rack again."""
+    if show is False:
+        ui.hideWindow(midi.widChannelRack)
+        return False
+    shown = next((w for w in (midi.widPlaylist, midi.widMixer, midi.widChannelRack) if ui.getVisible(w)), None)
+    if shown is None:
+        ui.showWindow(midi.widChannelRack)
+    ui.setFocused(midi.widChannelRack if shown is None else shown)
+    return shown is None
+
+def req_toggle_markers(changes):
+    """For each [tick, name]: FL adds a marker there, or removes the one that is at exactly that tick"""
+    import arrangement
+    for tick, name in changes:
+        arrangement.addAutoTimeMarker(tick, name)
+    return len(changes)
+
+def req_markers():
+    """[[tick, name as FL shows it], ...] of the song's markers. FL only tells a marker's place by jumping to
+    it with the time from it to the next one selected (in song mode; after the last comes the first). The
+    piano roll must not be open (req_piano_roll_aside)."""
+    import arrangement
+    before = req_song_view(mode="song")
+    found = {}
+    index = arrangement.jumpToMarker(1, True)
+    while index >= 0 and index not in found:  # -1: no markers
+        found[index] = [arrangement.selectionStart(), arrangement.getMarkerName(index)]
+        index = arrangement.jumpToMarker(1, True)
+    req_song_view(**before)
+    return [found[i] for i in sorted(found)]
+
+def req_audio_clips():
+    """[[index, name], ...] of the audio clip channels"""
+    return [[c, channels.getChannelName(c, True)] for c in range(channels.channelCount(True))
+            if channels.getChannelType(c, True) == midi.CT_AudioClip]
+
+def req_channel_window(channel, show):
+    """Show or hide a channel's window. Showing an audio clip's makes the draw tool place that clip."""
+    channels.showCSForm(find_channel(channel), int(show), True)
 
 def req_tweak(param, value, channel=None, track=None, slot=None, restore=False):
     """Set a control through the API, which makes it FL's last tweaked one (Tools > Last
@@ -981,10 +1096,11 @@ def req_tweak(param, value, channel=None, track=None, slot=None, restore=False):
 # the user allows it): these prepare the playlist and read FL's hint bar, which names
 # what's under the mouse, so each click is checked before and after.
 
-def req_playlist_view(bar=None, track=None, snap=None, pattern=None, zoom=None):
+def req_playlist_view(bar=None, track=None, snap=None, pattern=None, draw=False, zoom=None):
     """Show and focus the playlist; zoom it in (zoom > 0) or out (< 0) by that many of FL's
-    steps; scroll so bar is at its left edge and track at the top, set the snap (midi.Snap_*)
-    and the active pattern (the draw tool's clip). Returns what to put back and the timing facts."""
+    steps; scroll so bar is at its left edge and track shows, set the snap (midi.Snap_*)
+    and the active pattern. draw: the draw tool places it (it may have placed an audio clip before).
+    Returns what to put back and the timing facts."""
     before = {"vis_bar": playlist.getVisTimeBar(), "snap": ui.getSnapMode(), "pattern": patterns.patternNumber()}
     ui.showWindow(midi.widPlaylist)
     ui.setFocused(midi.widPlaylist)
@@ -997,12 +1113,37 @@ def req_playlist_view(bar=None, track=None, snap=None, pattern=None, zoom=None):
     if snap is not None:
         ui.setSnapMode(snap)
     if pattern is not None:
-        found = find_patterns(pattern)
-        if len(found) > 1:
-            raise ValueError(f"Patterns {found} are all named {pattern!r}: use a number")
-        if found[0] != patterns.patternNumber():
-            patterns.jumpToPattern(found[0])
+        number = find_pattern(pattern)
+        if draw or number != patterns.patternNumber():
+            patterns.jumpToPattern(number)
     return dict(before, ppq=general.getRecPPQ(), ppb=general.getRecPPB())
+
+LONGEST_BAR = 256  # in beats, longer than any time signature's
+BARS_CHECKED = 1000  # at least: signatures can change after the last clip too
+
+def req_song_bars():
+    """[[first tick, its bar, ticks a bar], ...] for the song's start and each change of the bars'
+    length. No API lists the time signature changes and general.getRecPPB ignores them; FL's text
+    for a time follows them, so this finds each bar's end in it."""
+    import arrangement
+
+    def bar_at(tick):
+        return int(arrangement.currentTimeHint(1, tick).split(":")[0])  # "bar:step:tick"; 1: song mode
+
+    start, bar, length = 0, 1, general.getRecPPB()
+    changes = [[start, bar, length]]
+    longest = LONGEST_BAR * general.getRecPPQ()
+    song_end = transport.getSongLength(SONGLENGTH_ABSTICKS)
+    while start <= song_end or bar <= BARS_CHECKED:
+        if (bar_at(start + length - 1), bar_at(start + length)) != (bar, bar + 1):
+            length = bisect.bisect_right(range(longest), bar, key=lambda tick: bar_at(start + tick))
+            if length == longest:
+                break  # FL counts no further
+            if changes[-1][0] == start:
+                changes.pop()
+            changes.append([start, bar, length])
+        start, bar = start + length, bar + 1
+    return changes
 
 ARRANGEMENT_HINT = "Current playlist arrangement: "
 
@@ -1024,13 +1165,22 @@ def req_hint():
 REQUEST_HANDLERS = {
     "rack_group": req_rack_group,
     "playlist_view": req_playlist_view,
+    "song_bars": req_song_bars,
     "hint": req_hint,
     "arrangement_jog": req_arrangement_jog,
     "api_names": req_api_names,
     "save": req_save,
     "unsaved": lambda: bool(general.getChangedFlag()),
+    "piano_roll_aside": req_piano_roll_aside,
     "song_state": req_song_state,
     "time_selection": req_time_selection,
+    "song_view": req_song_view,
+    "export_seconds": req_export_seconds,
+    "focus_any": req_focus_any,
+    "toggle_markers": req_toggle_markers,
+    "markers": req_markers,
+    "audio_clips": req_audio_clips,
+    "channel_window": req_channel_window,
     "tweak": req_tweak,
     "keybinds": req_keybinds,
     "run_keybind": req_run_keybind,
@@ -1057,6 +1207,7 @@ REQUEST_HANDLERS = {
     "sends_into": req_sends_into,
     "mixer_view": req_mixer_view,
     "get_channel": req_get_channel,
+    "step_notes": req_step_notes,
     "prepare_piano_roll": req_prepare_piano_roll,
     "piano_roll_step": req_piano_roll_step,
     "restore_selection": req_restore_selection,

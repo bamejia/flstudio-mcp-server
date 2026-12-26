@@ -190,9 +190,22 @@ class StoppedByUser(Exception):
 
 stop_pressed = threading.Event()  # set by block_input when the user presses Esc
 
-def stop_if_asked():
-    """Raise StoppedByUser once if the user pressed Esc; what cleans up after it isn't stopped"""
-    if stop_pressed.is_set():
+_stops_held = 0  # how many stop_later blocks run
+
+@contextlib.contextmanager
+def stop_later():
+    """The user's Esc doesn't cut short what's inside (putting things back): it stops the tool after it"""
+    global _stops_held
+    _stops_held += 1
+    try:
+        yield
+    finally:
+        _stops_held -= 1
+
+def stop_if_asked(held=False):
+    """Raise StoppedByUser once if the user pressed Esc; what cleans up after it isn't stopped. held: also in
+    a stop_later"""
+    if stop_pressed.is_set() and (held or not _stops_held):
         stop_pressed.clear()
         raise StoppedByUser("Stopped: the user pressed Esc. Don't run it again unless they ask.")
 
@@ -231,9 +244,22 @@ def require(*names):
     if names:
         refuse_if_full_screen()
 
+EXPORT_FORM = "TWAVRenderForm"  # FL's export window
+
+def exporting():
+    """Whether FL's export window is open. FL answers no requests while it renders, and runs those
+    sent meanwhile once it's done."""
+    form = user32.FindWindowW(EXPORT_FORM, None)
+    return bool(form and user32.IsWindowVisible(form))
+
+def refuse_if_exporting():
+    if exporting():
+        raise FLStudioError("FL Studio is exporting (its export window is open): it answers nothing until that's done.")
+
 def fl_request(cmd, timeout=10.0, **args):
     """Run a command in the FL Studio script and return its result"""
     stop_if_asked()
+    refuse_if_exporting()
     if not ensure_listener():
         raise FLStudioError(f"No MIDI input named '{INPUT_PORT_NAME}'. Available inputs: {mido.get_input_names()}")
     request_id = next(_request_ids)
@@ -314,6 +340,11 @@ user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, w
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user32.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
+user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowW.restype = wintypes.HWND
+user32.GetDlgCtrlID.argtypes = [wintypes.HWND]
+user32.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, ctypes.c_void_p, wintypes.UINT,
+                                       wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
 try:
     # Real pixels for window rectangles and the cursor on scaled displays (per-monitor v2)
     user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -324,6 +355,7 @@ kernel32.OpenProcess.restype = wintypes.HANDLE
 kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
                                                 ctypes.POINTER(wintypes.DWORD)]
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+user32.GetSystemDpiForProcess.argtypes = [wintypes.HANDLE]
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
 def process_path(pid):
@@ -549,7 +581,7 @@ def input_blocked(warnings, seconds=INPUT_BLOCK_SECONDS):
         finally:
             user32.PostThreadMessageW(thread_id, WM_QUIT, 0, 0)
             thread.join(1.0)
-        stop_if_asked()
+        stop_if_asked(held=True)  # (what's being put back around it still is)
     finally:
         stop_pressed.clear()
 
@@ -609,7 +641,8 @@ def open_in_fl(path):
 # share one workspace panel, so forms in the way are hidden for the moment and shown
 # again afterwards.
 MOUSEEVENTF_MOVE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP = 0x0001, 0x0002, 0x0004
-MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP = 0x0008, 0x0010
+MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL = 0x0008, 0x0010, 0x0800
+WHEEL_NOTCH = 120
 GA_PARENT, GA_ROOT = 1, 2
 SW_HIDE, SW_SHOWNA = 0, 8
 WM_CLOSE = 0x0010
@@ -684,7 +717,7 @@ def close_popups(known, wait=POPUP_WAIT):
     while time.time() < end:
         for hwnd, title in fl_windows():
             if hwnd not in known and hwnd not in posted and app_window(hwnd) and not class_name(hwnd).startswith("T"):
-                user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+                close_window(hwnd)
                 posted[hwnd] = title
         time.sleep(0.02)
     if posted:
@@ -799,9 +832,38 @@ def fl_forms(cls):
                   if visible and child_cls == cls]
     return forms
 
+WM_SETTEXT, WM_GETTEXT, WM_COMMAND = 0x000C, 0x000D, 0x0111
+SMTO_ABORTIFHUNG = 0x0002
+IDOK = 1
+FILE_NAME_BOX = 1001  # the id of the name's text box in Windows' save dialog
+
+def file_name_box(dialog):
+    """The text box for the name in one of Windows' save dialogs, or None"""
+    return next((hwnd for hwnd, cls, *_ in child_windows(dialog)
+                 if cls == "Edit" and user32.GetDlgCtrlID(hwnd) == FILE_NAME_BOX), None)
+
+def set_text(box, text):
+    """Put text in another program's text box; whether the box then holds it"""
+    held, reply = ctypes.create_unicode_buffer(len(text) + 2), ctypes.c_size_t()  # 2: room to see a longer text
+    for message, size, buffer in ((WM_SETTEXT, 0, ctypes.create_unicode_buffer(text)), (WM_GETTEXT, len(held), held)):
+        user32.SendMessageTimeoutW(box, message, size, buffer, SMTO_ABORTIFHUNG, 1000, ctypes.byref(reply))
+    return held.value == text
+
+def press_button(dialog, button):
+    """Press one of a Windows dialog's buttons, by its id"""
+    user32.PostMessageW(dialog, WM_COMMAND, button, 0)
+
+def close_window(hwnd):
+    """Close a window as its X button does"""
+    user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+
+def foreground_window():
+    """The window in front, of any program"""
+    return user32.GetForegroundWindow()
+
 def foreground_class():
     """Class name of the window that has the keyboard focus's top-level window"""
-    return class_name(user32.GetForegroundWindow())
+    return class_name(foreground_window())
 
 def fl_top_window(cls):
     """FL's visible top-level window of a class (a popup menu, a dialog) that has a size, or None"""
@@ -860,7 +922,33 @@ def screen_colors(x, ys):
     return [color(x, y) for y in ys]
 
 def window_dpi(hwnd):
-    return user32.GetDpiForWindow(hwnd) or 96
+    """The DPI FL draws its windows at on every monitor: the main monitor's when FL started"""
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    process = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    try:
+        return user32.GetSystemDpiForProcess(process) or 96
+    finally:
+        kernel32.CloseHandle(process)
+
+@contextlib.contextmanager
+def keys_held(keys):
+    """These keys pressed meanwhile"""
+    for vk in keys:
+        user32.keybd_event(vk, 0, 0, 0)
+    try:
+        yield
+    finally:
+        for vk in reversed(keys):
+            user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+
+def turn_wheel(x, y, notches, held=()):
+    """Turn the mouse wheel at (x, y) (up: notches > 0), holding the keys in held"""
+    hover(x, y)  # checks permissions and that FL is in front
+    with keys_held(held):
+        time.sleep(0.03)
+        user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, notches * WHEEL_NOTCH & 0xFFFFFFFF, 0)
+        time.sleep(0.05)
 
 def click(x, y, button="left", held=()):
     """Click at (x, y), holding the keys in held (e.g. (VK_SHIFT,)) during it"""
@@ -869,15 +957,10 @@ def click(x, y, button="left", held=()):
     down, up = ((MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP) if button == "left"
                 else (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP))
     user32.SetCursorPos(int(x), int(y))
-    for vk in held:
-        user32.keybd_event(vk, 0, 0, 0)
-    try:
+    with keys_held(held):
         user32.mouse_event(down, 0, 0, 0, 0)
         time.sleep(0.03)
         user32.mouse_event(up, 0, 0, 0, 0)
-    finally:
-        for vk in reversed(held):
-            user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
     time.sleep(0.1)
 
 def drag(x, y, to_y):
@@ -1126,37 +1209,55 @@ def require_fl_in_front():
 def fl_install_dir():
     return Path(window_process(fl_main_window()[0])[1]).parent
 
-def run_export_notes(timeout=5.0, before_shortcut=None, window_warnings=None, request=None):
+SHORTCUT_WAIT = 1.5  # seconds ExportNotes gets to answer Ctrl+Alt+Y before something else is tried
+
+def run_export_notes(before_shortcut, otherwise, request, window_warnings):
     """Trigger ExportNotes in FL Studio's focused piano roll and return its output.
-    before_shortcut runs once FL Studio is on screen, right before Ctrl+Alt+Y.
-    Problems putting the windows back are appended to window_warnings.
-    request adds fields to export_request.json, e.g. {"add_notes": [...]}."""
-    if window_warnings is None:
-        window_warnings = []
+    before_shortcut() runs once FL Studio is on screen, right before Ctrl+Alt+Y.
+    otherwise(answer, closed) runs it another way when the shortcut gets no answer, and returns its
+    output or None. answer(seconds): that output, or None if it doesn't come in time; closed: whether
+    the shortcut opened another script's window (it's closed by then).
+    request: the fields for export_request.json, e.g. {"add_notes": [...]}.
+    Problems putting the windows back are appended to window_warnings."""
     request_id = f"{time.time():.6f}"
-    EXPORT_REQUEST_FILE.write_text(json.dumps({**(request or {}), "id": request_id}))
+    EXPORT_REQUEST_FILE.write_text(json.dumps({**request, "id": request_id}))
+
+    def answer(seconds):
+        deadline = time.time() + seconds
+        while True:
+            stop_if_asked()
+            try:
+                state = json.loads(EXPORT_STATE_FILE.read_text())
+            except (OSError, ValueError):  # not written yet, or caught mid-write
+                state = None
+            if state and state.get("request_id") == request_id:
+                return state
+            if time.time() > deadline:
+                return None
+            time.sleep(0.05)
+
     try:
         with fl_in_front(window_warnings):
-            if before_shortcut:
-                before_shortcut()
-                time.sleep(0.1)
-            deadline = time.time() + timeout
-            retry_at = time.time() + 1.5  # press once more if the first press was missed
+            before_shortcut()
+            time.sleep(0.1)
+            front = user32.GetForegroundWindow()
             press_ctrl_alt_y()
-            while time.time() < deadline:
-                try:
-                    state = json.loads(EXPORT_STATE_FILE.read_text())
-                except (OSError, ValueError):  # not written yet, or caught mid-write
-                    state = None
-                if state and state.get("request_id") == request_id:
-                    return state
-                if retry_at and time.time() > retry_at:
-                    retry_at = None
-                    press_ctrl_alt_y()
-                time.sleep(0.05)
-            raise FLStudioError("ExportNotes didn't respond to Ctrl+Alt+Y within "
-                                f"{timeout}s. Run it once from the piano roll (Tools > Scripting > "
-                                "ExportNotes) so it becomes the 'last script', then try again.")
+            state = answer(SHORTCUT_WAIT)
+            if not state:
+                closed = False
+                for _ in range(3):
+                    if user32.GetForegroundWindow() == front or not fl_is_in_front():
+                        break
+                    press_keys(VK_ESCAPE)
+                    closed = True
+                    time.sleep(0.3)
+                state = otherwise(answer, closed)
+            if not state:
+                raise FLStudioError("ExportNotes didn't respond. Run it once from the piano roll's Tools menu (the "
+                                    "wrench, under Scripts) so it becomes FL's last-run script, then try again."
+                                    + ("" if permissions()["mouse"] else " With the mouse allowed (set_permissions, "
+                                       "only once the user says so) the tools do that themselves."))
+            return state
     finally:
         # Remove the request so running ExportNotes by hand later can't apply it again
         EXPORT_REQUEST_FILE.unlink(missing_ok=True)

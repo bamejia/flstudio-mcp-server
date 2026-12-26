@@ -13,23 +13,30 @@ import os
 import queue
 import re
 import sys
+import tempfile
+import threading
 import time
+from concurrent.futures import Future, TimeoutError as StillRunning
 from pathlib import Path
 
 import mido
 from mido import Message
 
+import audio
 import flp
 from fl_bridge import (CC_TEMPO_LSB, CC_TEMPO_MSB, CC_TEMPO_REPLY_LSB, CC_TEMPO_REPLY_MSB,
-                       CC_TEMPO_REQUEST, FL_USER_DATA_DIR, INPUT_PORT_NAME, VK_CONTROL, VK_DOWN, VK_END,
-                       VK_ESCAPE, VK_HOME, VK_L, VK_R, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP, FLStudioError,
+                       CC_TEMPO_REQUEST, FL_USER_DATA_DIR, INPUT_PORT_NAME, PIANO_ROLL_SCRIPTS_DIR,
+                       VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_L, VK_R, VK_RETURN, VK_RIGHT,
+                       VK_SHIFT, VK_UP, EXPORT_FORM, IDOK, FLStudioError, StoppedByUser,
                        ensure_listener, fl_in_front, fl_install_dir, child_windows, click, cursor_kept,
                        fl_log, fl_main_window, fl_request, focus_kept, focus_window, foreground_class, hover, fl_top_window,
                        require_fl_in_front, fl_forms, fl_top_windows, open_in_fl, permissions, press_keys,
-                       require, run_export_notes,
+                       press_ctrl_alt_y, require, run_export_notes,
                        save_permissions, drag, monitor_rect, screen_grab,
                        screen_colors, send, tempo_replies, type_text, uncovered, window_dpi, window_rect,
-                       window_title, mouse_parked, fl_is_in_front, ask_before_sound, stop_if_asked)
+                       window_title, mouse_parked, fl_is_in_front, ask_before_sound, stop_if_asked,
+                       stop_later, close_window, exporting, file_name_box, foreground_window,
+                       press_button, refuse_if_exporting, set_text, turn_wheel)
 
 
 def list_midi_ports():
@@ -248,17 +255,129 @@ def compact_note(n, ppq):
             note[key] = round(value, 3) if isinstance(value, float) else value
     return note
 
+def note_order(note):
+    return note["start"], note["note"]
+
+def grid_steps(notes):
+    """The steps FL's step grid marks for these notes (as get_notes): where each one starts, except
+    muted notes, which the grid leaves out"""
+    return {int(n["start"] * 4) for n in notes if not n.get("muted")}
+
+def fits_channel(expect, notes):
+    """Whether notes (as get_notes) can be all of a channel's in a pattern; expect: FL's step_notes.
+    ExportNotes checks the open piano roll the same way before it changes anything."""
+    starts = {step for step in grid_steps(notes) if step < expect["steps"]}
+    return starts == {step for step, _ in expect["notes"]} and all(
+        any(n["note"] == number and n["start"] * 4 < step + 1 and (n["start"] + n["length"]) * 4 > step - 0.01
+            for n in notes) for step, number in expect["notes"])
+
+# The piano roll's Tools menu: FL's own tools, then a column with the scripts. Px at 100% scaling
+WRENCH = (37, 15)  # its button, from the piano roll's top left
+WRENCH_MENU = (380, "bhrrsrrsrrrsrrsrsrrrrrrrsrrb")  # its least width (long script names widen it), its parts (menu_px)
+SCRIPT_X, SCRIPT_ROWS_BELOW = 230, "bhrrs"  # left of the scripts' names; what's above the first one's row
+SCRIPT_ROWS = 18  # from there to the menu's bottom
+EXPORT_NOTES_WIDTH = 59  # of the text "ExportNotes" there
+TEXT_CONTRAST = 150  # text differs at least this much (r + g + b) from its row's usual color
+
+def piano_roll_scripts():
+    """Names of the scripts FL lists in that menu, in its order: the user's and FL's own together"""
+    folders = PIANO_ROLL_SCRIPTS_DIR, fl_install_dir() / "System" / "Config" / "Piano roll scripts"
+    return sorted((path.stem for folder in folders for path in folder.glob("*.pyscript")), key=str.lower)
+
+def script_text_widths(menu):
+    """Widths (px at 100%) of the script names in the open menu, from the top; 0: an empty row"""
+    left, top, right, _ = window_rect(menu)
+    scale = menu_scale()
+    xs = range(round(left + SCRIPT_X * scale), round(right - 6 * scale))
+    half = round(5 * scale)
+    middles = [round(top + row_middle(SCRIPT_ROWS_BELOW + "r" * i)) for i in range(SCRIPT_ROWS)]
+    color = screen_grab(xs[0], middles[0] - half, xs[-1] + 1, middles[-1] + half + 1)
+    widths = []
+    for middle in middles:
+        columns = [[sum(color(x, y)) for y in range(middle - half, middle + half + 1)] for x in xs]
+        usual = collections.Counter(value for column in columns for value in column).most_common(1)[0][0]
+        text = [i for i, column in enumerate(columns) if any(abs(value - usual) > TEXT_CONTRAST for value in column)]
+        widths.append((text[-1] - text[0] + 1) / scale if text else 0)
+    return widths
+
+def pick_export_notes(warnings):
+    """Click ExportNotes in the Tools menu of the piano roll (in front). Another script could change
+    notes, so nothing is clicked (it raises) unless the menu shows as many scripts as there are
+    files, with a name as wide as ExportNotes in its row."""
+    names = piano_roll_scripts()
+    if "ExportNotes" not in names:
+        raise FLStudioError(f"ExportNotes.pyscript isn't in {PIANO_ROLL_SCRIPTS_DIR}.")
+    row = names.index("ExportNotes")
+    form = next((hwnd for hwnd, title in fl_forms("TEventEditForm") if title.startswith("Piano roll")), None)
+    if form is None:
+        raise FLStudioError("Couldn't find FL Studio's piano roll window.")
+
+    def as_expected(widths):
+        return ([width > 0 for width in widths] == [i < len(names) for i in range(SCRIPT_ROWS)]
+                and abs(widths[row] - EXPORT_NOTES_WIDTH) < 5)
+
+    with cursor_kept(), uncovered(form, warnings) as clear:
+        left, top, *_ = window_rect(form)
+        scale = window_dpi(form) / 96
+        x, y = left + WRENCH[0] * scale, top + WRENCH[1] * scale
+        clear(x, y)
+        try:
+            click(x, y)
+            menu = next(iter(wait_for(popups, bool, 1.5)), None)
+            if menu is None:
+                raise FLStudioError("The piano roll's Tools menu didn't open.")
+            left, top, right, bottom = window_rect(menu)
+            scale = menu_scale()
+            if (right - left < WRENCH_MENU[0] * scale
+                    or abs(bottom - top - menu_px(WRENCH_MENU[1])) > SNAP_MENU_SLACK * scale):
+                raise FLStudioError("The menu that opened isn't the piano roll's Tools menu as expected "
+                                    f"({right - left}x{bottom - top} px).")
+            widths = wait_for(lambda: script_text_widths(menu), as_expected, 1.0)
+            if not as_expected(widths):
+                raise FLStudioError(f"Couldn't tell which script in FL's menu is ExportNotes (files: {names}; widths "
+                                    f"of the names in the menu: {[round(width) for width in widths if width]}).")
+            click(left + (SCRIPT_X + 30) * scale, top + row_middle(SCRIPT_ROWS_BELOW + "r" * row))
+            menus_closed()
+        finally:
+            escape_menu()
+
+def export_notes_again(answer, closed, before, prep, warnings):
+    """Run ExportNotes after its shortcut got no answer: FL forgot it (it does when it restarts), or the
+    shortcut ran another script: the last one run, or the one now in its place (FL remembers the
+    last script by its position in the list, which moves when a script is added or removed).
+    answer, closed: run_export_notes'; before: undo_state from before the shortcut; prep:
+    prepare_piano_roll's reply. Returns its output, or None."""
+    added = history_added(before)  # (FL replies once it's done with a slow script)
+    state = answer(0)
+    if state:
+        return state
+    changed = lambda: fl_request("step_notes", channel=prep["channel"]) != prep["expect"]
+    undo_it = added or changed()  # added is None if FL's history is full
+    if undo_it:
+        move_history(added or 1, undo=True)
+        if changed():
+            raise FLStudioError("FL ran another piano roll script instead of ExportNotes, and its change couldn't "
+                                f"be undone: check the notes of {prep['channel_name']}.")
+        warnings.append("FL ran another piano roll script first; what it did was undone.")
+    if permissions()["mouse"]:
+        pick_export_notes(warnings)
+    elif not closed and not undo_it and fl_is_in_front():
+        press_ctrl_alt_y()  # in case FL missed it
+    return answer(3.5)
+
 def read_notes(channel, pattern=None, new_notes=None, removed_notes=None):
     """Export one channel's piano roll notes in a pattern (channel: name or global index),
     after removing removed_notes ({note, start}) and adding new_notes ({note, start,
-    length, velocity}) if given. Returns {"notes", "removed", "warnings"}."""
+    length, velocity}) if given. Returns {"notes", "removed", "warnings"}. Raises, with nothing
+    changed, if FL shows another channel's notes. If ExportNotes isn't FL's last-run script, it's
+    run from FL's menu (while the mouse is allowed)."""
     require("focus")  # before any change, so a refusal leaves FL as it was
     prep = fl_request("prepare_piano_roll", channel=channel, pattern=pattern)
-    debug_trail = []
+    debug_trail, before = [], {}
 
     def step(action, want_open=None, timeout=1.5):
         """Send one piano roll step; FL applies it after the request returns, so poll for the result"""
-        state = fl_request("piano_roll_step", action=action)
+        state = fl_request("piano_roll_step", action=action, channel=prep["channel"])
         deadline = time.time() + timeout
         while want_open is not None and state["visible"] != want_open and time.time() < deadline:
             time.sleep(0.05)
@@ -268,57 +387,108 @@ def read_notes(channel, pattern=None, new_notes=None, removed_notes=None):
 
     def open_piano_roll():
         # Runs once FL Studio is in front (doing this while FL is in the background
-        # stops Windows from bringing it forward). showWindow alone keeps the channel
-        # the piano roll last showed; closing it and reopening it with F7 switches it
-        # to the selected channel. FL's caption is just "Piano roll -", so this only
-        # checks the piano roll has focus; the step-grid comparison below checks the channel.
-        step("show", want_open=True)
+        # stops Windows from bringing it forward). FL's caption is just "Piano roll -", so
+        # this only checks the piano roll has focus; ExportNotes checks the channel.
         step("hide", want_open=False)
-        if not step("f7", want_open=True)["visible"]:
-            raise FLStudioError(f"FL Studio's piano roll didn't reopen. Steps: {debug_trail}")
+        if not step("open", want_open=True)["visible"]:
+            raise FLStudioError(f"FL Studio's piano roll didn't open. Steps: {debug_trail}")
         step("focus")
         time.sleep(0.1)
         caption = step("state")["caption"]
         if not caption.lower().startswith("piano roll"):
             raise FLStudioError(f"FL Studio's piano roll didn't get focus (focused window: {caption!r}). "
                                 f"Steps: {debug_trail}")
+        before.update(fl_request("undo_state"))
 
     warnings = []
     try:
         try:
             edits = {key: value for key, value in (("add_notes", new_notes), ("remove_notes", removed_notes)) if value}
-            state = run_export_notes(before_shortcut=open_piano_roll, window_warnings=warnings,
-                                     request=edits or None)
+            state = run_export_notes(
+                open_piano_roll, lambda answer, closed: export_notes_again(answer, closed, before, prep, warnings),
+                {"expect": prep["expect"], **edits}, warnings)
         except FLStudioError as e:
             raise FLStudioError(f"{e} Steps: {debug_trail}") if debug_trail and "Steps:" not in str(e) else e
+        if state.get("wrong_channel"):
+            raise FLStudioError(f"FL's piano roll didn't show the notes of {prep['channel_name']}; nothing was "
+                                f"changed. Steps: {debug_trail}")
+        ppq = state["ppq"]
+        notes = sorted((compact_note(n, ppq) for n in state["notes"]), key=note_order)
+        removed = state.get("removed", 0)
+        if new_notes or removed:
+            # Channels with the same notes (or none) pass ExportNotes' check: see that this one changed
+            if not wait_for(lambda: fits_channel(fl_request("step_notes", channel=prep["channel"]), notes), bool, 1.0):
+                move_history(1, undo=True)
+                raise FLStudioError(f"FL changed the notes of another channel than {prep['channel_name']}, so the "
+                                    "change was undone.")
     finally:
         fl_request("restore_selection", **prep["restore"])
-    ppq = state["ppq"]
-    notes = sorted((compact_note(n, ppq) for n in state["notes"]), key=lambda n: (n["start"], n["note"]))
-    removed = state.get("removed", 0)
     if removed_notes and removed < len(removed_notes):
         warnings.append(f"Only {removed} of {len(removed_notes)} notes were found and removed "
                         "(matched by note number and start).")
-    # FL's step grid marks the step each note starts on; a mismatch suggests the wrong piano
-    # roll was read. The grid was read before any edits, so expect the added notes' steps too;
-    # a removed note may empty its step, so with removals the notes only have to fit in the grid.
-    note_steps = sorted({n["time_ticks"] * 4 // ppq for n in state["notes"]})
-    expected_steps = sorted(set(prep["steps_on"]) | {int(n["start"] * 4) for n in new_notes or []})
-    if (not set(note_steps) <= set(expected_steps)) if removed_notes else note_steps != expected_steps:
-        warnings.append(f"{prep['channel_name']}: note start steps {note_steps} don't match the step grid "
-                        f"{expected_steps}; the export may come from a different piano roll.")
     return {"notes": notes, "removed": removed, "warnings": warnings, "ppq": ppq}
+
+def unchanged_song():
+    """The open project as its file has it (flp.Project); None if FL has newer changes, no file
+    fits (its steps in the active pattern must be FL's too) or its notes can't be read"""
+    if fl_request("unsaved"):
+        return None
+    try:
+        song = flp.read(find_open_song()[0])
+    except (FLStudioError, ValueError):
+        return None
+    if not song.notes_known():
+        return None
+    active = fl_request("get_pattern", pattern="", fields=["steps"])[0]
+    saved = song_notes(song, active["pattern"])
+    fits = all(ch["steps_on"] == saved_steps(saved.pop(ch["index"], []), active) for ch in active["channels"])
+    # FL leaves out channels without steps
+    return song if fits and not any(saved_steps(notes, active) for notes in saved.values()) else None
+
+def song_notes(project, pattern):
+    """{channel index: notes as get_notes} of a pattern (its number) in a saved project; {} without one"""
+    found = {}
+    for note in project.pattern_notes(pattern) if project else ():
+        found.setdefault(note.channel, []).append(compact_note(note._asdict(), project.ppq))
+    return {channel: sorted(notes, key=note_order) for channel, notes in sorted(found.items())}
+
+def saved_steps(notes, pattern):
+    """The steps FL shows for a channel's notes in a pattern (FL's data of it)"""
+    return sorted(s for s in grid_steps(notes) if s < pattern["length_beats"] * 4)
+
+def read_patterns(command, fields, **target):
+    """(FL's data of the patterns, warnings) from its get_pattern or get_all_patterns, with each channel's
+    notes if asked for. An unchanged project's steps and notes come from its file: to show FL's
+    script a pattern's steps, the pattern has to become the active one, which marks the project
+    as changed."""
+    groups, warnings = fl_groups(fields), []
+    song = unchanged_song() if "steps" in groups else None
+    if song:
+        groups = [g for g in groups if g != "steps"] or ["name"]  # no groups: FL would leave out the channels
+    data = fl_request(command, fields=groups, **target)
+    for pattern in data:
+        saved = song_notes(song, pattern["pattern"])
+        for ch in pattern["channels"]:
+            if song:
+                ch["notes"] = saved.get(ch["index"], [])
+                ch["steps_on"] = saved_steps(ch["notes"], pattern)
+            elif "notes" in fields:
+                ch["notes"] = []
+                # A channel with only muted notes has no steps: look if it's the one asked for
+                if ch["steps_on"] or target.get("channel"):
+                    read = read_notes(ch["index"], pattern["pattern"])
+                    ch["notes"] = read["notes"]
+                    warnings.extend(read["warnings"])
+    return data, warnings
 
 def with_warnings(result, warnings):
     """Attach warnings only when there are any"""
     return {"result": result, "warnings": warnings} if warnings else result
 
 def shape_patterns(data, fields, single_channel):
-    """Shape FL's get_pattern / get_all_patterns data: {pattern: {channel: picked fields}}
-    (or just the picked fields for a single channel), reading notes if asked for;
-    for ["instruments"], {pattern: [names of the channels used in it]}; for ["pattern_color"],
-    {pattern: "#RRGGBB"}"""
-    warnings = []
+    """Shape read_patterns' data: {pattern: {channel: picked fields}} (or just the picked fields
+    for a single channel); for ["instruments"], {pattern: [names of the channels used in it]};
+    for ["pattern_color"], {pattern: "#RRGGBB"}"""
     content_only = set(fields) <= {"steps", "notes"}
     shaped = {}
     for pattern, pattern_label in zip(data, labels(data, "name", "pattern")):
@@ -327,7 +497,7 @@ def shape_patterns(data, fields, single_channel):
             continue
         channel_labels = labels(pattern["channels"], "name", "index")
         if fields == ["instruments"]:
-            # The step grid marks every note start, so a channel with notes has steps too
+            # The step grid marks where notes start, so a channel with notes that aren't muted has steps
             shaped[pattern_label] = [label for ch, label in zip(pattern["channels"], channel_labels)
                                      if ch["steps_on"]]
             continue
@@ -336,16 +506,11 @@ def shape_patterns(data, fields, single_channel):
             ch["steps"] = ch.pop("steps_on", None)
             if "color" in ch:
                 ch["color"] = hex_color(ch["color"])
-            if "notes" in fields:
-                # The step grid marks every note start, so channels without steps have no notes
-                read = read_notes(ch["index"], pattern["pattern"]) if ch["steps"] else {"notes": [], "warnings": []}
-                ch["notes"] = read["notes"]
-                warnings.extend(read["warnings"])
             if content_only and not single_channel and not any(ch[f] for f in fields):
                 continue
             channels[channel_label] = pick(ch, fields)
         shaped[pattern_label] = next(iter(channels.values()), None) if single_channel else channels
-    return shaped, warnings
+    return shaped
 
 def get_pattern_names():
     """Names of the non-empty patterns."""
@@ -378,30 +543,29 @@ def get_pattern(pattern: str, channel: str = "", fields: list[str] | None = None
     """
     Per-channel data of a pattern: {channel: value}.
     pattern: number, or name or its start. channel: only this one (as get_channel); empty = all.
-    fields: get_channel's, plus steps(s: on-steps as 16ths from 0) and notes(n: as get_notes;
-      slow, FL comes to the front); or alone: instruments(i): names of the channels used, or
-      pattern_color(pcol): the pattern's "#RRGGBB". Default: info, mixer, steps.
+    fields: get_channel's, plus steps(s: on-steps as 16ths from 0) and notes(n: as get_notes; with
+      unsaved changes slow, FL comes to the front); or alone: instruments(i): names of the channels
+      used, or pattern_color(pcol): the pattern's "#RRGGBB". Default: info, mixer, steps.
     One field gives bare values; with channel, just its value. Only steps/notes skips empty
     channels. Patterns sharing a name are keyed by pattern.
     """
     fields = pattern_fields(fields, ("info", "mixer", "steps"))
-    data = fl_request("get_pattern", pattern=pattern, channel=channel or None, fields=fl_groups(fields))
-    shaped, warnings = shape_patterns(data, fields, single_channel=bool(channel))
+    data, warnings = read_patterns("get_pattern", fields, pattern=pattern, channel=channel or None)
+    shaped = shape_patterns(data, fields, single_channel=bool(channel))
     return with_warnings(shaped if len(shaped) > 1 else next(iter(shaped.values())), warnings)
 
 def get_all_patterns(fields: list[str] | None = None):
     """
     Every non-empty pattern's data: {pattern: {channel: value}}.
     fields: as get_pattern. Default ["s"] (steps); ["i"] gives {pattern: [channel names]},
-    ["pcol"] {pattern: "#RRGGBB"}; notes(n) reads every piano roll (slow). For channel
-    settings use get_channel.
+    ["pcol"] {pattern: "#RRGGBB"}; notes(n) with unsaved changes reads every piano roll (slow).
+    For channel settings use get_channel.
     """
     fields = pattern_fields(fields, ("steps",))
-    data = fl_request("get_all_patterns", timeout=60.0, fields=fl_groups(fields))
-    shaped, warnings = shape_patterns(data, fields, single_channel=False)
-    return with_warnings(shaped, warnings)
+    data, warnings = read_patterns("get_all_patterns", fields, timeout=60.0)
+    return with_warnings(shape_patterns(data, fields, single_channel=False), warnings)
 
-def get_notes(channel: str, pattern: str = "", out: str = ""):
+def get_notes(channel: str = "", pattern: str = "", out: str = "", file: str = ""):
     """
     Piano roll notes of a channel in a pattern: [{note, start, length}]; note = MIDI number
     (60 = C5 in FL), start/length in beats from the pattern start; velocity (0-127, default
@@ -409,17 +573,39 @@ def get_notes(channel: str, pattern: str = "", out: str = ""):
     channel: name or its start, or channel rack index. pattern: number, or name or its
     start; empty = active pattern.
     out: absolute path: write the notes there as JSON instead and return {notes: count, file}.
-    FL comes to the front briefly; ExportNotes must be FL's last-run piano roll script.
+    file: another song (as get_playlist): its saved notes; pattern needed, no channel = all:
+    {channel: notes}.
+    Read in the background from the song's file. Only with unsaved changes FL comes to the front
+    briefly (after an FL restart it also takes the mouse once, to start ExportNotes).
     """
-    read = read_notes(channel, pattern or None)
-    if not out:
-        return with_warnings(read["notes"], read["warnings"])
     path = Path(out)
-    if not path.is_absolute():
+    if out and not path.is_absolute():
         raise ValueError(f"out must be an absolute path, got {out!r}")
+    if file:
+        notes, warnings = file_notes(file, channel, pattern), []
+    elif channel:
+        data, warnings = read_patterns("get_pattern", ["notes"], pattern=pattern, channel=channel)
+        notes = data[0]["channels"][0]["notes"]
+    else:
+        raise ValueError('Give a channel; get_pattern with fields ["n"] reads all of them.')
+    if not out:
+        return with_warnings(notes, warnings)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(read["notes"], separators=(",", ":")), encoding="utf-8")
-    return with_warnings({"notes": len(read["notes"]), "file": str(path)}, read["warnings"])
+    path.write_text(json.dumps(notes, separators=(",", ":")), encoding="utf-8")
+    count = sum(map(len, notes.values())) if isinstance(notes, dict) else len(notes)
+    return with_warnings({"notes": count, "file": str(path)}, warnings)
+
+def file_notes(file, channel, pattern):
+    """A saved song's notes in a pattern: a channel's, or without one {channel: notes}"""
+    song = flp.read(find_song(file))
+    patterns = {n: song.patterns.get(n) or f"Pattern {n}" for n in sorted(song.patterns.keys() | song.notes.keys())}
+    if not pattern:
+        raise ValueError(f"Give one of its patterns: {patterns}")
+    notes = song_notes(song, numbered(pattern, patterns, "pattern"))
+    if channel:
+        return notes.get(numbered(channel, song.channels, "channel"), [])
+    names = [{"index": c, "name": song.channels.get(c) or f"Channel {c}"} for c in notes]
+    return dict(zip(labels(names, "name", "index"), notes.values()))
 
 NOTE_KEYS = ("note", "start", "length", "velocity")
 NOTE_KEY_ALIASES = {"n": "note", "s": "start", "l": "length", "len": "length", "v": "velocity", "vel": "velocity"}
@@ -534,8 +720,7 @@ def replace_notes(channel: str, file: str, track: str = "0", pattern: str = ""):
     edited = read_notes(channel, pattern or None,
                         new_notes=[{k: n[k] for k in NOTE_KEYS} for n in add],
                         removed_notes=[{"note": n["note"], "start": n["start"]} for n in remove])
-    # The step-grid check is meant for small edits; here the result is checked against the file
-    warnings += [w for w in edited["warnings"] if w not in warnings and "step grid" not in w]
+    warnings += [w for w in edited["warnings"] if w not in warnings]
     result = {"removed": edited["removed"], "added": len(add), "kept": kept, "total": len(edited["notes"])}
     off_remove, off_add, _ = diff_notes(edited["notes"], target, edited["ppq"])
     if off_remove or off_add:
@@ -568,7 +753,12 @@ def redo(steps: int = 1):
 
 def open_song():
     """The open project's file name, from FL's window title (no API tells it); "" before its first save"""
+    refuse_if_exporting()  # the title shows the progress then
     return window_title(fl_main_window()[0]).rpartition(" - FL Studio")[0]
+
+def open_box():
+    """A message box or dialog FL has open (it holds up FL's script), or None"""
+    return fl_top_window("TMsgForm") or fl_top_window("#32770")
 
 def save(ok: bool = False):
     """
@@ -587,7 +777,7 @@ def save(ok: bool = False):
     except FLStudioError:  # a box FL opened holds its script up
         saved = False
     if not saved:
-        box = fl_top_window("TMsgForm") or fl_top_window("#32770")
+        box = open_box()
         raise FLStudioError(f"{file!r} wasn't saved" + (f": FL Studio shows the box {window_title(box)!r}, which the "
                                                         "user has to answer." if box else ", or FL didn't answer in time."))
     return file
@@ -1044,6 +1234,10 @@ def set_values(cmd, given, renamed=None, **ids):
     if not given:
         raise ValueError("Nothing to change")
     data = fl_request(cmd, **ids, **{k: color_value(v) if k == "color" else v for k, v in given.items()})
+    switched = lambda now: all(now[k] == v for k, v in given.items() if k in ("muted", "solo"))
+    if not switched(data):  # FL switches these a moment later
+        number = data.get("index", data.get("track"))  # (the name may have changed)
+        data = wait_for(lambda: fl_request(cmd, **{k: number for k in ids}), switched, 1, every=0.05)
     data["color"] = hex_color(data["color"])
     if isinstance(data.get("sends_to"), list):
         data["sends_to"] = {s["name"]: s["level"] for s in data["sends_to"]}
@@ -1133,10 +1327,14 @@ def draw_tool():
     except FLStudioError:
         press_keys(VK_P)
 
-def hint_ticks(text, ppq, ppb):
+def song_bars():
+    """The open song's bars (flp.Bars), from FL"""
+    return flp.Bars(fl_request("song_bars"))
+
+def hint_ticks(text, ppq, bars):
     """Ticks from the song start for a hint like "21:12:05" (bar:16th step:tick), else None"""
     match = HINT_TIME.match(text)
-    return None if match is None else (int(match[1]) - 1) * ppb + (int(match[2]) - 1) * ppq // 4 + int(match[3])
+    return None if match is None else bars.span(int(match[1]))[0] + (int(match[2]) - 1) * ppq // 4 + int(match[3])
 
 def playlist_layout():
     """(the playlist form, its grid rect (left, top, right, bottom) with the ruler, the x of the
@@ -1163,9 +1361,30 @@ SNAP_MENU = ("main", None, "line", "cell", None, "none", "1/6 step", "1/4 step",
              "1/6 beat", "1/4 beat", "1/3 beat", "1/2 beat", "beat", "bar", None, "events", "markers")
 SNAP_ITEMS = {"main": -1, "none": 3, "1/6 step": 4, "1/4 step": 5, "1/3 step": 6, "1/2 step": 7, "step": 8}
 SNAP_NONE, SNAP_STEP = SNAP_ITEMS["none"], SNAP_ITEMS["step"]
-SNAP_MENU_HEIGHT, SNAP_MENU_EDGE, SNAP_MENU_SEP = 324, 1.6, 7.2  # px: whole menu, top border, a separator block
 SNAP_MENU_SLACK = 12  # px its height may differ by (FL versions, themes) and still be read
-MENU_ROW_EXACT = 17.6  # a popup menu row, px at 100% (22 px at 125%)
+# FL's popup menus don't grow evenly with its scaling, and not at all above 200% (measured px)
+MENU_SIZES = {1: {"r": 19, "h": 16, "s": 7, "b": 2}, 1.25: {"r": 22, "h": 19, "s": 9, "b": 2},
+              1.5: {"r": 25, "h": 22, "s": 9, "b": 2}, 1.75: {"r": 31, "h": 25, "s": 11, "b": 2},
+              2: {"r": 34, "h": 28, "s": 13, "b": 3}}
+
+def menu_scale():
+    """The scaling FL draws its popup menus and its own plugins at (1 = 100%)"""
+    return min(window_dpi(fl_main_window()[0]) / 96, max(MENU_SIZES))
+
+def menu_px(parts):
+    """The height in px of these parts of an FL popup menu together: r a row, h a section header, s a
+    separator, b its top or bottom border"""
+    scale = menu_scale()
+    sizes = MENU_SIZES[min(MENU_SIZES, key=lambda known: abs(known - scale))]
+    return sum(sizes[part] for part in parts)
+
+def row_middle(above):
+    """The middle of a popup menu's row, px below the menu's top; above: the parts above it (menu_px)"""
+    return menu_px(above) + menu_px("r") / 2
+
+def item_parts(items):
+    """menu_px's parts of a menu with these items (None: a separator)"""
+    return "b" + "".join("s" if item is None else "r" for item in items) + "b"
 
 VIEW_LOG = Path(__file__).resolve().parent / "logs" / "playlist_view.log"
 VIEW_LOG_MAX = 300_000  # bytes; then it becomes playlist_view.log.1
@@ -1195,15 +1414,17 @@ def zoom_view(steps):
     time.sleep(0.6)
 
 def scroll_view(bar):
-    """Scroll the playlist so a bar (1 = song start) is at its left edge; FL animates it too"""
+    """Scroll the playlist so a bar (1 = song start) is at its left edge; FL animates it too. FL
+    scrolls by bars as long as the song's first settings say (ppb), whatever the time signatures."""
     view_log(f"scroll to bar {bar}")
     fl_request("playlist_view", bar=bar)
     time.sleep(0.5)
 
-def menu_highlight(rect, scale):
+def menu_highlight(rect):
     """(top, bottom) of an open FL popup menu's highlighted row (the dark run down its right edge),
     or None"""
     _, top, right, bottom = rect
+    scale = menu_scale()
     x = right - round(6 * scale)
     color = screen_grab(x, top, x + 1, bottom)
     light = [sum(color(x, y)) for y in range(top, bottom)]
@@ -1220,6 +1441,21 @@ def menu_highlight(rect, scale):
     runs = [r for r in runs if len(r) >= 6 * scale]
     return (top + runs[0][0], top + runs[0][-1]) if len(runs) == 1 else None
 
+def menu_item(rect, items):
+    """(middle, item) of the highlighted row of an open FL popup menu: its middle below the menu's top, None if
+    there's none; item None if it isn't one of items (the menu's rows from the top, None for a separator)"""
+    band = menu_highlight(rect)
+    if band is None:
+        return None, None
+    middle, parts = (band[0] + band[1]) / 2 - rect[1], item_parts(items)
+    return middle, next((item for i, item in enumerate(items, 1) if item is not None
+                         and menu_px(parts[:i]) <= middle < menu_px(parts[:i + 1])), None)
+
+def menu_like(size, menu):
+    """Whether a popup menu's size (px) is about that of menu: (width at 100%, menu_px's parts)"""
+    scale = menu_scale()
+    return abs(size[0] - menu[0] * scale) <= 40 * scale and abs(size[1] - menu_px(menu[1])) <= 40 * scale
+
 def hint_at(x, y, clear=None):
     """FL's hint with the mouse at (x, y), once two reads agree (it can lag a mouse move); clear:
     uncovered's, if given"""
@@ -1235,12 +1471,12 @@ def hint_at(x, y, clear=None):
     return text
 
 class PlaylistMouse:
-    """FL in front, the playlist scrolled to a bar and track, the target track renamed to
+    """FL in front, the playlist scrolled to a time and track, the target track renamed to
     ROW_TOKEN, covering FL windows hidden as needed; everything (zoom too) is put back on exit"""
 
-    def __init__(self, track, bar, pattern=None, warnings=None):
-        """warnings: a list to add problems to (some only show up on exit)"""
-        self.track, self.bar, self.pattern = track, bar, pattern
+    def __init__(self, track, ticks=0, pattern=None, warnings=None):
+        """ticks: the time. warnings: a list to add problems to (some only show up on exit)"""
+        self.track, self.ticks, self.pattern = track, ticks, pattern
         self.warnings = [] if warnings is None else warnings
         self.unread_steps = 0  # zoom steps sent since the ruler was last read (put_zoom_back)
 
@@ -1248,19 +1484,21 @@ class PlaylistMouse:
         require("mouse", "focus")
         target = fl_request("set_playlist_track", track=self.track)
         self.track, self.name = target["track"], target["name"]
-        self.exits = contextlib.ExitStack()
+        self.exits = Exits()
         try:
             self.exits.enter_context(fl_in_front(self.warnings))
             self.exits.enter_context(cursor_kept())
-            # The target bar a bar in from the left edge, the target track at the top
-            view = fl_request("playlist_view", bar=max(1, int(self.bar) - 1), track=self.track, pattern=self.pattern)
+            self.bars = song_bars()
+            view = fl_request("playlist_view", track=self.track, pattern=self.pattern, draw=self.pattern is not None)
             self.exits.callback(fl_request, "playlist_view", bar=view["vis_bar"], pattern=view["pattern"])
+            self.ppq, self.ppb = view["ppq"], view["ppb"]
+            # The time a bar in from the left edge (scroll_view's bars)
+            fl_request("playlist_view", bar=max(1, self.ticks // self.ppb))
             fl_request("set_playlist_track", track=self.track, name=ROW_TOKEN)
             self.exits.callback(self.restore_name)
-            self.ppq, self.ppb = view["ppq"], view["ppb"]
             self.form, self.grid, self.names_x = playlist_layout()
-            view_log(f"start: track {self.track}, bar {self.bar}, the user's bar {view['vis_bar']}, grid {self.grid}, "
-                     f"{self.ppb} ticks a bar")
+            view_log(f"start: track {self.track}, {self.ticks} ticks, the user's bar {view['vis_bar']}, grid {self.grid}, "
+                     f"bars {self.bars.changes}")
             self.clear = self.exits.enter_context(uncovered(self.form, self.warnings))
             # Runs while covering windows are still hidden: it reads the ruler
             self.exits.callback(self.put_zoom_back)
@@ -1337,7 +1575,7 @@ class PlaylistMouse:
         rounds agree (FL animates zooms and scrolls)"""
         reads = []
         for _ in range(20):
-            reads.append([hint_ticks(self.hint(x, y), self.ppq, self.ppb) for x in xs])
+            reads.append([hint_ticks(self.hint(x, y), self.ppq, self.bars) for x in xs])
             if len(reads) >= 3 and reads[-1] == reads[-2] == reads[-3]:
                 return reads[-1]
             time.sleep(0.1)
@@ -1347,7 +1585,7 @@ class PlaylistMouse:
         """The first pixel of the tick the ruler shows at x (a tick spans pixels, zoomed in far)"""
         x = round(x)
         for _ in range(math.ceil(per_tick) + 1):  # at most a tick's width
-            if hint_ticks(self.hint(x - 1, y), self.ppq, self.ppb) != seen:
+            if hint_ticks(self.hint(x - 1, y), self.ppq, self.bars) != seen:
                 break
             x -= 1
         return x
@@ -1378,22 +1616,14 @@ class PlaylistMouse:
             raise FLStudioError("The playlist's snap menu didn't open.")
         time.sleep(0.2)  # drawn
         rect = window_rect(opened[0])
-        scale = window_dpi(opened[0]) / 96
-        if abs((rect[3] - rect[1]) / scale - SNAP_MENU_HEIGHT) > SNAP_MENU_SLACK:
+        if abs(rect[3] - rect[1] - menu_px(item_parts(SNAP_MENU))) > SNAP_MENU_SLACK * menu_scale():
             close_boxes()
             raise FLStudioError("The playlist's snap menu isn't as expected; nothing changed.")
-        band = menu_highlight(rect, scale)
-        if band is None:
+        middle, item = menu_item(rect, SNAP_MENU)
+        if middle is None:
             close_boxes()
             raise FLStudioError("Couldn't see which snap the playlist has.")
-        middle = (band[0] + band[1]) / 2 - rect[1]
-        y = SNAP_MENU_EDGE * scale
-        for item in SNAP_MENU:
-            height = (SNAP_MENU_SEP if item is None else MENU_ROW_EXACT) * scale
-            if item is not None and y <= middle < y + height:
-                return rect, middle, SNAP_ITEMS.get(item)
-            y += height
-        return rect, middle, None
+        return rect, middle, SNAP_ITEMS.get(item)
 
     def snap(self, mode):
         """Snap the playlist to mode (midi.Snap_*: 3 none ... 8 step) with its own snap menu (the
@@ -1410,7 +1640,7 @@ class PlaylistMouse:
                 close_boxes()
                 menu = self.snap_menu()[0]
                 click((menu[0] + menu[2]) // 2, menu[1] + middle)
-                closed = not wait_for(popups, lambda p: not p, 1.5)
+                closed = menus_closed()
             except FLStudioError:
                 closed = False
             if not closed:
@@ -1420,7 +1650,7 @@ class PlaylistMouse:
         time.sleep(0.05)
         menu_keys(["down"] * mode)  # the items after Main: Line, Cell, (none), 1/6 step, ... in midi.Snap_* order
         press_keys(VK_RETURN)
-        wait_for(popups, lambda p: not p, 1.5)
+        menus_closed()
         self.exits.callback(put_back)
         now = self.snap_menu()[2]
         close_boxes()
@@ -1439,7 +1669,7 @@ class PlaylistMouse:
         if low - 6 <= x < low and ticks * self.x_ticks[2] < 6:
             return low
         if not low <= x <= high:
-            raise FLStudioError(f"Couldn't scroll the playlist to {tick_text(ticks, self.ppq, self.ppb)} at this "
+            raise FLStudioError(f"Couldn't scroll the playlist to {tick_text(ticks, self.ppq, self.bars)} at this "
                                 "zoom; make it wider.")
         return round(x)
 
@@ -1462,7 +1692,7 @@ class PlaylistMouse:
         """x where FL's hint at (x, y) shows that time (the ruler's reading can be a tick off far
         zoomed in)"""
         for _ in range(4):
-            shown = hint_ticks(self.stable_hint(x, y), self.ppq, self.ppb)
+            shown = hint_ticks(self.stable_hint(x, y), self.ppq, self.bars)
             if shown is None or abs(shown - ticks) * self.x_ticks[2] < 0.5:
                 break
             x = self.nudged(x, ticks - shown)
@@ -1508,7 +1738,7 @@ class PlaylistMouse:
         # time, so zooming back in (about the middle) shows it
         steps = next((k for k in range(1, MAX_ZOOM) if nearest(span * ZOOM_STEP ** k)[1] < span * 0.3), None)
         if steps is None:
-            raise FLStudioError(f"Couldn't scroll the playlist to {tick_text(ticks, self.ppq, self.ppb)}.")
+            raise FLStudioError(f"Couldn't scroll the playlist to {tick_text(ticks, self.ppq, self.bars)}.")
         self.make_room(steps, now)
         self.zoom(-steps)
         out = self.per_tick()
@@ -1607,14 +1837,27 @@ class PlaylistMouse:
                 self.restore_name()
         return self.row_y
 
+    def row_again(self):
+        """row() after something that can scroll the tracks a little (FL shows a clip it makes):
+        finds the row again if its top edge isn't where it was"""
+        top, _ = self.row()
+        if [track_hint(self.stable_hint(self.names_x, y))[0] == self.name for y in (top - 1, top)] != [False, True]:
+            view_log(f"the tracks moved: finding track {self.track}'s row again")
+            del self.row_y
+            fl_request("playlist_view", track=self.track)
+            time.sleep(0.5)  # FL animates it
+            fl_request("set_playlist_track", track=self.track, name=ROW_TOKEN)
+        return self.row()
+
     def token_y(self):
         """A y in the target track's row (scan the names column down for the token); sets
         self.mode from the hint there (track_hint)"""
         _, top, _, bottom = self.grid
-        for y in range(top, bottom, 8):
-            name, self.mode = track_hint(self.hint(self.names_x, y))
-            if name == ROW_TOKEN:
-                return y
+        for step in (32, 8):  # most rows are over 32 px tall, none under 10
+            for y in range(top, bottom, step):
+                name, self.mode = track_hint(self.hint(self.names_x, y))
+                if name == ROW_TOKEN:
+                    return y
         raise FLStudioError(f"Couldn't find playlist track {self.track}'s row.")
 
     def find_row(self):
@@ -1622,16 +1865,17 @@ class PlaylistMouse:
         is_target = lambda y: track_hint(self.hint(self.names_x, y))[0] == ROW_TOKEN
         y = self.token_y()
 
-        def edge(inside, outside):
+        def edge(step):
+            """The row's last y in the direction of step (px a try)"""
+            inside, outside = y, y + step
+            while outside < bottom and is_target(outside):
+                inside, outside = outside, outside + step
+            outside = min(outside, bottom)
             while abs(inside - outside) > 1:
                 middle = (inside + outside) // 2
                 inside, outside = (middle, outside) if is_target(middle) else (inside, middle)
             return inside
-        row_top = edge(y, y - 8)
-        below = y + 16
-        while below < bottom and is_target(below):
-            below += 16
-        row_bottom = edge(below - 16, min(below, bottom))
+        row_top, row_bottom = edge(-16), edge(16)
         if row_bottom - row_top < 10:
             raise FLStudioError(f"Couldn't measure playlist track {self.track}'s row ({row_top}-{row_bottom}).")
         return row_top, row_bottom
@@ -1639,6 +1883,12 @@ class PlaylistMouse:
     def row_middle(self):
         row_top, row_bottom = self.row()
         return (row_top + row_bottom) / 2
+
+    def row_low(self):
+        """A y in the target track's row where the hint over a clip is its time: in the upper part of an
+        audio clip it's about its fades"""
+        row_top, row_bottom = self.row()
+        return row_top + (row_bottom - row_top) * 0.8
 
     def checked(self, x, y):
         """FL's hint at (x, y), after checking the spot is in the target track's row"""
@@ -1657,24 +1907,25 @@ class PlaylistMouse:
 
     def clip_at(self, x, y):
         """(start, length) in ticks of the clip FL's hint names at (x, y), or None. Over a clip
-        the hint is "start for length", e.g. "3:06:00 for 2:00:00" (a length counts from 0)."""
+        the hint is "start for length", e.g. "3:06:00 for 2:00:00". FL writes a length as the time
+        that far from the song start, counted from 0, whatever the time signatures at the clip."""
         text = self.checked(x, y)
         if " for " not in text:
             return None
         start, length = text.split(" for ", 1)
         bars, steps, ticks = (int(n) for n in length.split(":"))
-        return hint_ticks(start, self.ppq, self.ppb), bars * self.ppb + steps * self.ppq // 4 + ticks
+        return hint_ticks(start, self.ppq, self.bars), self.bars.span(bars + 1)[0] + steps * self.ppq // 4 + ticks
 
-def clip_ticks(bar, ppq, ppb):
+def clip_ticks(bar, ppq, bars):
     """Ticks from the song start of a 1-based bar given in whole beats"""
-    beats = (bar - 1) * ppb / ppq
-    if bar < 1 or abs(beats - round(beats)) > 1e-6:
-        raise ValueError("bar must be 1 or more, in whole beats (e.g. 3, or 3.25 = bar 3 beat 2 in 4/4)")
-    return round(beats) * ppq
+    ticks = point_ticks(bar, ppq, bars)
+    if (ticks - bars.span(bars.number(ticks))[0]) % ppq:
+        raise ValueError("bar must be in whole beats (e.g. 3, or 3.25 = bar 3 beat 2 in 4/4)")
+    return ticks
 
 TIME_TEXT = re.compile(r"^\s*(\d+)\s*:\s*(\d+)\s*(?::\s*(\d+))?\s*$")
 
-def point_ticks(time_, ppq, ppb):
+def point_ticks(time_, ppq, bars):
     """Ticks from the song start of a time: a bar number (1 = song start; decimals are parts of a
     bar, rounded to a tick) or FL's "bar:step:tick" text (16th steps from 1, ticks from 0)"""
     if isinstance(time_, str):
@@ -1683,16 +1934,18 @@ def point_ticks(time_, ppq, ppb):
         if match:
             bar, step, tick = int(match[1]), int(match[2]), int(match[3] or 0)
             per_step = ppq // 4
-            if bar < 1 or not 1 <= step <= ppb // per_step or not 0 <= tick < per_step:
-                raise ValueError(f"{time_!r}: bar from 1, step 1-{ppb // per_step}, tick 0-{per_step - 1}")
-            return (bar - 1) * ppb + (step - 1) * per_step + tick
+            start, length = bars.span(max(bar, 1))
+            into = (step - 1) * per_step + tick
+            if bar < 1 or not 0 <= into < length or tick >= per_step:
+                raise ValueError(f"{time_!r}: bar from 1, step 1-{math.ceil(length / per_step)}, tick 0-{per_step - 1}")
+            return start + into
         try:
             time_ = float(time_)
         except ValueError:
             raise ValueError(f"A time is a bar (3.25) or \"bar:step:tick\" (3:05:12), not {time_!r}") from None
     if not time_ >= 1:  # also refuses NaN
         raise ValueError(f"Bar {time_} is before the song start (bar 1)")
-    return round((time_ - 1) * ppb)
+    return bars.tick(time_)
 
 # The step grids, coarsest first: (snap item, parts of a step)
 SNAP_GRIDS = ((SNAP_ITEMS["step"], 1), (SNAP_ITEMS["1/2 step"], 2), (SNAP_ITEMS["1/3 step"], 3),
@@ -1707,12 +1960,15 @@ def point_snap(times, ppq):
             return mode, step // parts
     return SNAP_NONE, None
 
-def tick_text(ticks, ppq, ppb):
-    bars, rest = divmod(ticks, ppb)
-    return f"{bars + 1}:{rest // (ppq // 4) + 1:02d}:{rest % (ppq // 4):02d}"
+def tick_text(ticks, ppq, bars):
+    bar = bars.number(ticks)
+    rest = ticks - bars.span(bar)[0]
+    return f"{bar}:{rest // (ppq // 4) + 1:02d}:{rest % (ppq // 4):02d}"
 
-def clip_text(clip, ppq, ppb):
-    return f"{tick_text(clip[0], ppq, ppb)} for {clip[1] / ppb:g} bar{'' if clip[1] == ppb else 's'}"
+def clip_text(clip, ppq, bars):
+    start, length = clip
+    count = f"{bars.position(start + length) - bars.position(start):g}"
+    return f"{tick_text(start, ppq, bars)} for {count} bar{'' if count == '1' else 's'}"
 
 def place_pattern(pattern: str, bar: float, track: str = "1"):
     """
@@ -1724,34 +1980,84 @@ def place_pattern(pattern: str, bar: float, track: str = "1"):
     """
     require("mouse", "focus")  # before any change, so a refusal leaves FL as it was
     timing = fl_request("playlist_view")
-    ticks = clip_ticks(bar, timing["ppq"], timing["ppb"])
-    half_step = timing["ppq"] // 8
-    with PlaylistMouse(track, bar, pattern=pattern) as view:
-        y = view.row_middle()
-        # The draw tool starts the clip at the 16th step nearest the click: click where the
-        # hint shows the target time (within half a step), on empty grid
-        x0, spot = round(view.x_of(ticks)), None
-        for x in sorted(range(max(x0 - 4, view.grid[0]), x0 + 5), key=lambda x: abs(x - x0)):
-            shown = hint_ticks(view.checked(x, y), view.ppq, view.ppb)
-            if shown is not None and abs(shown - ticks) < half_step:
-                spot = x
-                break
-        if spot is None:
-            raise FLStudioError(f"Track {view.track} has a clip at {tick_text(ticks, view.ppq, view.ppb)} "
-                                "or the time couldn't be found there; nothing placed.")
-        view.snap(SNAP_STEP)  # the draw tool puts the clip on the playlist's snap
-        draw_tool()
-        hover(spot, y)
+    ticks = clip_ticks(bar, timing["ppq"], song_bars())
+    with PlaylistMouse(track, ticks, pattern=pattern) as view:
+        placed = draw_clip(view, ticks)
+    return with_warnings(clip_text(placed, view.ppq, view.bars), view.warnings)
+
+def draw_clip(view, ticks, take=None):
+    """Put a clip on view's track with FL's draw tool; returns it as clip_at. take: makes FL's draw tool
+    draw the one wanted, once the spot is known to be free (default: it already does)."""
+    y, half_step = view.row_low(), view.ppq // 8
+    # The draw tool starts the clip at the 16th step nearest the click: click where the hint shows the
+    # target time (within half a step), on empty grid
+    x0, spot = round(view.x_of(ticks)), None
+    there = view.clip_at(x0 + 2, y)
+    taken = there and there[0] <= ticks < sum(there)
+    near = range(max(x0 - 4, view.grid[0]), x0 + 5)
+    for x in [] if taken else sorted(near, key=lambda x: abs(x - x0)):
+        shown = hint_ticks(view.checked(x, y), view.ppq, view.bars)
+        if shown is not None and abs(shown - ticks) < half_step:
+            spot = x
+            break
+    if spot is None:
+        raise FLStudioError(f"Track {view.track} has a clip at {tick_text(ticks, view.ppq, view.bars)} "
+                            "or the time couldn't be found there; nothing placed.")
+    view.snap(SNAP_STEP)  # the draw tool puts the clip on the playlist's snap
+    if take is not None:
+        take()
+    draw_tool()
+    view.checked(spot, y)  # (a window can have opened there)
+    placed = ()  # until it's looked at
+    with undone_on_error(lambda: placed is not None):
         click(spot, y)
         time.sleep(0.2)
         fl_request("ui", hint="")  # so the next hover shows the new clip's hint
         placed = view.clip_at(spot + 2, y)
         if placed is None or placed[0] != ticks:
-            if placed is not None:
-                move_history(1, undo=True)
-            raise FLStudioError(f"The clip didn't land at {tick_text(ticks, view.ppq, view.ppb)} "
-                                f"({'none placed' if placed is None else 'undone'}).")
-    return with_warnings(clip_text(placed, view.ppq, view.ppb), view.warnings)
+            raise FLStudioError(f"The clip didn't land at {tick_text(ticks, view.ppq, view.bars)}, so none was added.")
+    return placed
+
+def place_audio(clip: str, bar: float, track: str = "1"):
+    """
+    Place an audio clip in the playlist, as place_pattern. clip: an audio clip channel's name, its start
+    or its channel rack index, or a sample to add as a new one, as add_sample's file. The spot must be
+    free; the whole sample is placed. Returns {"channel", "clip": FL's "start for length"
+    (bar:step:tick)}. Undo steps: the clip, and the channel if it's new.
+    """
+    require("mouse", "focus")  # before any change, so a refusal leaves FL as it was
+    clips = dict(fl_request("audio_clips"))
+    found = [] if Path(clip).is_absolute() else match_names(clip, clips)
+    if not found and clip.strip().isdecimal():
+        found = [int(clip)]
+        if found[0] not in clips:
+            raise ValueError(f"Channel {clip} isn't an audio clip; these are: {clips or 'none'}")
+    if len(found) > 1:
+        raise ValueError(f"Several audio clip channels match {clip!r}: { {n: clips[n] for n in found} }")
+    channel, name = (found[0], clips[found[0]]) if found else (None, None)
+    sample = None if found else sample_file(clip)
+    timing, rack = fl_request("playlist_view"), fl_request("rack_group")
+    ticks = clip_ticks(bar, timing["ppq"], song_bars())
+
+    def take():
+        """Have the draw tool draw the clip: it draws the audio clip added last, or whose window opened
+        last, until a pattern is picked again"""
+        nonlocal channel, name
+        view.exits.callback(fl_request, "playlist_view", pattern=timing["pattern"], draw=True)
+        if sample:
+            channel, name = add_sample_channel(sample, "audio", sample.stem)
+        else:
+            fl_request("channel_window", channel=channel, show=True)
+            fl_request("channel_window", channel=channel, show=False)
+    warnings = []
+    try:
+        with (undone_on_error(lambda: sample is not None and channel is not None),
+              PlaylistMouse(track, ticks, warnings=warnings) as view):
+            placed = draw_clip(view, ticks, take)
+    finally:
+        if sample:
+            warnings += rack_filter_back(rack, name)
+    return with_warnings({"channel": name, "clip": clip_text(placed, view.ppq, view.bars)}, warnings)
 
 def delete_clip(bar: float, track: str):
     """
@@ -1761,13 +2067,13 @@ def delete_clip(bar: float, track: str):
     """
     require("mouse", "focus")  # before any change, so a refusal leaves FL as it was
     timing = fl_request("playlist_view")
-    ticks = clip_ticks(bar, timing["ppq"], timing["ppb"])
-    with PlaylistMouse(track, bar) as view:
-        y = view.row_middle()
+    ticks = clip_ticks(bar, timing["ppq"], song_bars())
+    with PlaylistMouse(track, ticks) as view:
+        y = view.row_low()
         x = view.x_of(ticks + timing["ppq"] // 8)
         clip = view.clip_at(x, y)
         if clip is None or not clip[0] <= ticks < clip[0] + clip[1]:
-            raise FLStudioError(f"No clip covers {tick_text(ticks, view.ppq, view.ppb)} on track {view.track}; "
+            raise FLStudioError(f"No clip covers {tick_text(ticks, view.ppq, view.bars)} on track {view.track}; "
                                 "nothing deleted.")
         draw_tool()
         hover(x, y)
@@ -1776,7 +2082,7 @@ def delete_clip(bar: float, track: str):
         fl_request("ui", hint="")
         if view.clip_at(x, y) == clip:
             raise FLStudioError("The clip is still there after the right-click.")
-    return with_warnings(clip_text(clip, view.ppq, view.ppb), view.warnings)
+    return with_warnings(clip_text(clip, view.ppq, view.bars), view.warnings)
 
 # No API lists the playlist's clips or tells where the open project's file is: get_playlist finds
 # the file by its name in these folders and reads the clips from it.
@@ -1856,11 +2162,11 @@ def bar_range(bars):
 
 def numbered(query, names, kind):
     """The number a number, exact name or name start picks from {number: name}"""
-    if query.strip().isdigit():
-        if int(query) not in names:
-            raise ValueError(f"{kind.capitalize()} {query} doesn't exist (1-{max(names)}).")
+    if query.strip().isdigit() and int(query) in names:
         return int(query)
     matches = match_names(query, names)
+    if not matches and query.strip().isdigit():
+        raise ValueError(f"{kind.capitalize()} {query} doesn't exist ({min(names)}-{max(names)}).")
     if len(matches) != 1:
         shown = {i: names[i] for i in matches} or {i: n for i, n in names.items() if n != f"Track {i}"}
         raise ValueError(f"{'Several' if matches else 'No'} {kind}s match {query!r}: {shown}")
@@ -1924,7 +2230,7 @@ def get_playlist(bars: str = "", track: str = "", arr: str = "", file: str = "")
     shown = numbered(arr, arrangements, "arrangement") if arr else min(project.current + 1, len(arrangements))
     arrangement = project.arrangements[shown - 1]
     signatures = project.signatures(arrangement)
-    bar = functools.partial(project.bar, signatures=signatures)
+    bar = project.bars(signatures).position
 
     clips = arrangement.clips
     names = clip_labels(project, clips)
@@ -1963,9 +2269,9 @@ def get_playlist(bars: str = "", track: str = "", arr: str = "", file: str = "")
 # Rename box's title names the current one; FPT_ArrangementJog switches to the next or
 # previous one (wrapping) and FL's hint then names it.
 ARRANGEMENT_BUTTON = "Current Arrangement"
-MENU_ROW = 18  # menu row height at 100% scaling, MENU_ROW_EXACT rounded (for counting rows)
 VK_A, VK_C, VK_D = 0x41, 0x43, 0x44
 RENAME_TITLE = re.compile(r"Rename (.*) as\.\.\.", re.S)
+COPY_TRACKS_TITLE = "Copy track modes?"  # asked first for a new arrangement in a song with instrument or audio tracks
 ARRANGEMENT_ACTIONS = {"": "list", "l": "list", "a": "add", "c": "clone", "r": "rename", "d": "delete",
                        "del": "delete", "s": "switch", "go": "switch"}
 arrangement_button_x = None  # where the button was last found
@@ -1990,7 +2296,7 @@ class ArrangementMenu:
     def __enter__(self):
         require("mouse", "focus")
         self.warnings = []
-        self.exits = contextlib.ExitStack()
+        self.exits = Exits()
         try:
             self.exits.enter_context(fl_in_front(self.warnings))
             self.exits.enter_context(cursor_kept())
@@ -2044,8 +2350,12 @@ class ArrangementMenu:
         if not popup:
             raise FLStudioError("The Current Arrangement menu didn't open.")
         time.sleep(0.1)  # drawn
+        return wait_for(lambda: self.read(popup), bool, 1)  # (again while it's not all drawn)
+
+    def read(self, popup):
+        """open's answer, from the open menu's colors"""
         left, top, _, bottom = window_rect(popup)
-        scale = window_dpi(popup) / 96
+        scale = menu_scale()
         runs = [run for run in color_runs(screen_colors(left + round(3 * scale), range(top, bottom)))
                 if run[1] - run[0] >= 10 * scale]
         # The headers share a color: the arrangements' rows lie between the first two
@@ -2053,8 +2363,8 @@ class ArrangementMenu:
         if len(headers) < 2:
             raise FLStudioError("Couldn't read the Current Arrangement menu (its layout differs).")
         first, last = top + headers[0][1], top + headers[1][0]
-        count = round((last - first) / (MENU_ROW * scale))
-        if count < 1 or abs(last - first - count * MENU_ROW * scale) > count + 1:
+        count = round((last - first) / menu_px("r"))
+        if count < 1 or abs(last - first - count * menu_px("r")) > count + 1:
             raise FLStudioError("Couldn't read the Current Arrangement menu (its rows differ).")
         row = (last - first) / count
         # The row below the second header (Clone) isn't highlighted
@@ -2068,8 +2378,11 @@ class ArrangementMenu:
     def box(self, vk, cls):
         """Press a menu letter and wait for the box it opens"""
         press_keys(vk)
-        form = wait_for(lambda: fl_top_window(cls), bool, 1.5)
-        if not form:
+        form = wait_for(lambda: fl_top_window(cls) or fl_top_window("TMsgForm"), bool, 1.5)
+        if form and window_title(form) == COPY_TRACKS_TITLE:
+            press_keys(VK_RETURN)  # Yes
+            form = wait_for(lambda: fl_top_window(cls), bool, 1.5)
+        if not form or form != fl_top_window(cls):
             raise FLStudioError("FL's box for that didn't open.")
         return form
 
@@ -2146,11 +2459,12 @@ def arrangement_index(name, state):
 def arrangement(action: str = "", name: str = ""):
     """
     Playlist arrangements (mouse: only while the user allows it). action: list(l, default),
-    add(a), clone(c) (copies the current one), rename(r) (the current one), delete(d) (the
-    current one), switch(s). name: the new name (add, clone, rename), or the one to switch to
-    (number = place in FL's list, or name). New and cloned ones become current. Returns
-    {"names": [...], "current": number} for list, else {"current": name, "index": number,
-    "count": number}. FL comes to the front and the mouse opens the playlist's menu.
+    add(a) (an empty one, with the same instrument tracks), clone(c) (copies the current one),
+    rename(r) (the current one), delete(d) (the current one), switch(s). name: the new name (add,
+    clone, rename), or the one to switch to (number = place in FL's list, or name). New and cloned
+    ones become current. Returns {"names": [...], "current": number} for list, else {"current":
+    name, "index": number, "count": number}. FL comes to the front and the mouse opens the
+    playlist's menu.
     """
     act = ARRANGEMENT_ACTIONS.get(action.lower().strip(), action.lower().strip())
     if act not in ARRANGEMENT_ACTIONS.values():
@@ -2195,7 +2509,7 @@ def arrangement(action: str = "", name: str = ""):
 # unticked, so the filter is never empty (FL seemed to refuse that).
 RECORD_FILTER = ("automation", "score", "audio", "clips")
 RECORD_HINT = re.compile(r"Record\s*(?:\((.*)\))?")
-RECORD_MENU_SIZE = (318, 157)  # the record button's menu at 100% scaling
+RECORD_MENU = (318, "bhhrrrrrrrb")  # the record button's menu: its width at 100% scaling, its parts (menu_px)
 record_button_at = None  # where the button was last found
 
 class RecordFilter:
@@ -2203,7 +2517,7 @@ class RecordFilter:
 
     def __enter__(self):
         self.warnings = []
-        self.exits = contextlib.ExitStack()
+        self.exits = Exits()
         try:
             self.exits.enter_context(fl_in_front(self.warnings))
             self.exits.enter_context(cursor_kept())
@@ -2263,11 +2577,9 @@ class RecordFilter:
         if len(menu) != 1:
             raise FLStudioError("The record button's menu didn't open.")
         left, top, right, bottom = window_rect(menu[0])
-        scale = window_dpi(menu[0]) / 96
-        size = ((right - left) / scale, (bottom - top) / scale)
-        if any(abs(a - b) > 40 for a, b in zip(size, RECORD_MENU_SIZE)):
-            raise FLStudioError(f"The menu that opened isn't the record button's as expected "
-                                f"({size[0]:.0f}x{size[1]:.0f}); nothing pressed.")
+        if not menu_like((right - left, bottom - top), RECORD_MENU):
+            raise FLStudioError("The menu that opened isn't the record button's as expected "
+                                f"({right - left}x{bottom - top} px); nothing pressed.")
         time.sleep(0.2)
         press_keys(VK_HOME)  # Home and Enter: no API (ui.enter didn't pick in FL's menus)
         time.sleep(0.15)
@@ -2373,10 +2685,8 @@ CURVES = ["smooth", "hold", "single curve", "single curve 2", "single curve 3", 
 CURVE_ALIASES = {"linear": None, "lin": None, "l": None, "step": "hold", "h": "hold", "s": "smooth",
                  "sine": "half sine", "single curve 1": "single curve", "double curve 1": "double curve"}
 TOOLS_MENU_X = 0.858  # the middle of TOOLS across FL's main menu bar
-TOOLS_MENU_SIZE = (445, 326)  # the Tools menu (two columns) at 100% scaling
-LAST_TWEAKED_ROW = 27  # the middle of its "Last tweaked" row, above its bottom (100%)
-CREATE_CLIP_ROW = 134  # rows' middles below the Last tweaked submenu's top (100%)
-COPY_VALUE_ROW = 235
+TOOLS_MENU = (445, "brrrrhrrrrrhrrhrrhrrb")  # the Tools menu (two columns): its width at 100%, its parts (menu_px)
+CREATE_CLIP_ROW, COPY_VALUE_ROW = "bhhrrrrrs", "bhhrrrrrsrrhrrh"  # what's above these in its Last tweaked submenu
 POINT_GAP = 8  # px at 100% scaling: points closer than this get the playlist zoomed in (their hints mix)
 SNAP_CELL = 2.8  # px (100%) a snap cell needs for a click to land in it (a miss is placed again)
 FREE_TICK = 2.1  # px (100%) a tick needs for points off every snap grid (no snap: FL puts them where clicked)
@@ -2395,6 +2705,12 @@ CHECK_CURVES = True  # tests turn it off to look at what FL drew
 
 def popups():
     return fl_top_windows("TQuickPopupMenuWindow")
+
+@stop_later()  # (Escape for a menu that's fading out would go to FL's window behind it and close that)
+def menus_closed():
+    """Wait until no FL menu is open; False if one stays open. A menu fades out after a choice in it:
+    within 1 s, but in about 3 s while the monitors are off."""
+    return not wait_for(popups, lambda menus: not menus, 5)
 
 UNDO_MARKER = "MCP automation clip"  # a named undo point before the tool's first change
 
@@ -2437,15 +2753,16 @@ def undo_through(marker, start, limit=UNDO_CAP):
         move_history(steps, undo=False)
     raise FLStudioError(f"Couldn't find {marker!r} in FL's undo history (FL's hint: {hint!r}); nothing undone.")
 
+@stop_later()
 def close_boxes(boxes=("TNameEditForm",)):
     """Close FL's popup menu (API; Escape if that fails) and boxes of these classes (Escape: no
     API, and FL refuses API calls while one is open) left open"""
-    for attempt in range(6):
+    for _ in range(6):
         if any(fl_top_window(cls) for cls in boxes):
-            escape = True
+            escape = foreground_class() in boxes  # (one that's closing isn't: another window would get the key)
         elif popups():
-            fl_request("ui", close_menu=True)  # a closed menu's window may linger a moment
-            escape = attempt >= 3  # the API didn't close it
+            fl_request("ui", close_menu=True)
+            escape = not menus_closed()
         else:
             return
         if escape:
@@ -2486,32 +2803,36 @@ def last_tweaked_item(row):
         raise FLStudioError("FL's Tools menu didn't open.")
     tools = opened[0]
     left, top, right, bottom = window_rect(tools)
-    scale = window_dpi(tools) / 96
-    size = ((right - left) / scale, (bottom - top) / scale)
-    if any(abs(a - b) > 40 for a, b in zip(size, TOOLS_MENU_SIZE)):
-        raise FLStudioError(f"The menu that opened isn't FL's Tools menu as expected ({size[0]:.0f}x{size[1]:.0f}).")
-    hover(left + 60 * scale, bottom - LAST_TWEAKED_ROW * scale)
+    if not menu_like((right - left, bottom - top), TOOLS_MENU):
+        raise FLStudioError("The menu that opened isn't FL's Tools menu as expected "
+                            f"({right - left}x{bottom - top} px).")
+    scale = menu_scale()
+    hover(left + 60 * scale, bottom - row_middle("br"))  # Last tweaked: the last row but one
     sub = wait_for(lambda: [p for p in popups() if p != tools], bool, 1.5)
     if len(sub) != 1:
         raise FLStudioError("FL's Last tweaked menu didn't open.")
     left, top, _, _ = window_rect(sub[0])
-    click(left + 60 * scale, top + row * scale)
-    if wait_for(popups, lambda p: not p, 1.5):
+    click(left + 60 * scale, top + row_middle(row))
+    if not menus_closed():
         raise FLStudioError("FL's Last tweaked menu stayed open.")
 
 RACK_FILTER = "Channel display filter"  # the channel rack caption's filter menu (its hint)
 RACK_FILTER_SPOT = (112, 8)  # px (100%) from the rack's top left: on that button
-# Its menu: All, a separator, Automation, Unsorted, then the user's groups (middles, px at 100% below its top)
-RACK_ALL_ROW, RACK_UNSORTED_ROW = 9.6, 52
+# What's above All and Unsorted in its menu (menu_px): All, a separator, Automation, Unsorted, the user's groups
+RACK_ALL_ROW, RACK_UNSORTED_ROW = "b", "brsr"
 RACK_GROUPS_TRIED = 12  # Unsorted + up to 11 of the user's groups
 MENU_ITEM_X = 30  # px (100%) into a menu: on its items' text
 
 def rack_filter_back(before, created=None):
     """Put the channel rack's filter group back: FL switches it to "Automation" when it makes an
-    automation clip, and undo doesn't switch it back (no API sets it). Picks rows of the rack's
-    filter menu (All first when it showed every channel) until the group's channels are before's,
-    the new clip's channel aside. before: a rack_group reply. Returns warnings."""
-    same = lambda: [n for n in fl_request("rack_group")["names"] if n != created] == before["names"]
+    automation clip ("Audio" for an audio clip), and undo doesn't switch it back (no API sets it).
+    Picks rows of the rack's filter menu (All first when it showed every channel) until the group's
+    channels are before's, the new clip's channel aside. before: a rack_group reply. Returns warnings."""
+    def same():
+        now = fl_request("rack_group")["names"]
+        if created in now and len(now) > len(before["names"]):
+            now.remove(created)
+        return now == before["names"]
     warnings, shown = [], False
     try:
         if same():
@@ -2534,9 +2855,9 @@ def rack_filter_back(before, created=None):
                 raise FLStudioError("couldn't find its filter button")
             button = (button[0] + 3 * scale, button[1])  # into it: the sweep stops at its left edge
             rows = [RACK_ALL_ROW] if len(before["names"]) == before["all"] else []
-            rows += [RACK_UNSORTED_ROW + i * MENU_ROW_EXACT for i in range(RACK_GROUPS_TRIED)] + [RACK_ALL_ROW]
+            rows += [RACK_UNSORTED_ROW + "r" * i for i in range(RACK_GROUPS_TRIED)] + [RACK_ALL_ROW]
             height = None  # the menu's, once seen
-            below_menu = lambda row: height is not None and row * scale > height - 4 * scale  # 4: its bottom border
+            below_menu = lambda row: height is not None and row_middle(row) > height - menu_px("b")
             for row in dict.fromkeys(rows):
                 if below_menu(row):
                     continue
@@ -2549,15 +2870,15 @@ def rack_filter_back(before, created=None):
                 if below_menu(row):
                     close_boxes()
                     continue
-                click(menu[0] + MENU_ITEM_X * scale, menu[1] + round(row * scale))
-                if wait_for(popups, lambda p: not p, 1):
+                click(menu[0] + MENU_ITEM_X * menu_scale(), menu[1] + round(row_middle(row)))
+                if not menus_closed():
                     close_boxes()
                 if wait_for(same, bool, 1):
                     break
             else:
                 raise FLStudioError("no group in its filter menu matched")
     except FLStudioError as error:
-        warnings.append(f"FL switched the channel rack's filter to Automation and it couldn't be switched back "
+        warnings.append(f"FL switched the channel rack's filter to another group and it couldn't be switched back "
                         f"({error}): pick it in the rack's caption.")
     finally:
         if shown and not before["visible"]:
@@ -2566,11 +2887,11 @@ def rack_filter_back(before, created=None):
 
 INSERT_TRACK_UNDO = "Undone: Playlist insert track"  # FL's hint after undoing a track insert
 
-def insert_playlist_track(after, bar, warnings=None):
+def insert_playlist_track(after, ticks, warnings=None):
     """Insert an empty playlist track after one (Insert one, in the next track's menu, adds a
     track above that one); returns the new track's number"""
     before = fl_request("undo_state")
-    with PlaylistMouse(after, bar, warnings=warnings) as view:
+    with PlaylistMouse(after, ticks, warnings=warnings) as view:
         top, bottom = view.row()
         below = view.track + 1
         name = fl_request("set_playlist_track", track=below)["name"]
@@ -2584,7 +2905,7 @@ def insert_playlist_track(after, bar, warnings=None):
         time.sleep(0.1)
         menu_keys(["up"] * 4)  # Move down, ..., Insert one
         press_keys(VK_RETURN)
-        wait_for(popups, lambda p: not p, 1.5)
+        menus_closed()
     # The insert adds one undo entry; a full history can't count it, so FL's hint names the newest
     added = history_added(before)
     if added is None:
@@ -2633,9 +2954,9 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
     plugin_param = not (track and slot is None) and param != "mix"
     require("mouse", "focus")  # before any change, so a refusal leaves FL as it was
     timing = fl_request("playlist_view")
-    ppq, ppb = timing["ppq"], timing["ppb"]
+    ppq, bars = timing["ppq"], song_bars()
     step = ppq // 4
-    bar_ticks = lambda time_: point_ticks(time_, ppq, ppb)
+    bar_ticks = lambda time_: point_ticks(time_, ppq, bars)
 
     # [ticks, 0-1 value, curve on to the next point (None: linear), its tension]; a display text
     # stays text until after the undo marker (its probe leaves an undo entry: counted, undone on error)
@@ -2669,7 +2990,6 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
     if end_ticks > clip[-1][0]:
         clip.append([end_ticks, clip[-1][1], None, 0.0])
     clip[-1][2:] = [None, 0.0]
-    start_bar = start / ppb + 1
     segments = list(zip(clip, clip[1:]))
     # The snap the points between the ends are added on (FL places the clip's ends itself)
     snap_mode, cell = point_snap([c[0] for c in clip[1:-1]], ppq)
@@ -2679,13 +2999,12 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
     need = max(gaps + [SNAP_CELL / cell if cell else FREE_TICK])
     if need > MAX_TICK:
         a, b = segments[gaps.index(max(gaps))]
-        raise ValueError(f"Points at {tick_text(a[0], ppq, ppb)} and {tick_text(b[0], ppq, ppb)} are too close for "
+        raise ValueError(f"Points at {tick_text(a[0], ppq, bars)} and {tick_text(b[0], ppq, bars)} are too close for "
                          f"FL's playlist (at least {math.ceil(POINT_GAP / MAX_TICK)} ticks apart, "
                          f"{math.ceil(TENSION_GAP / MAX_TICK)} with tension).")
 
     names_before = collections.Counter(c["name"] for c in fl_request("get_channel_names"))
     rack_before = fl_request("rack_group")
-    selection = fl_request("song_state")["selection_beats"]
     tweaked = view = None
     notes = []  # both playlist views' warnings
     undo_start = fl_request("save_undo", name=UNDO_MARKER)
@@ -2695,8 +3014,8 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
         for c in clip:
             if isinstance(c[1], str):
                 c[1] = found[c[1]]
-        target = insert_playlist_track(after, start_bar, notes) if after else to
-        with PlaylistMouse(target, start_bar, warnings=notes) as view:
+        target = insert_playlist_track(after, start, notes) if after else to
+        with PlaylistMouse(target, start, warnings=notes) as view:
             scale = window_dpi(view.form) / 96
             top, bottom = view.row()
             head_y = top + round(3 * scale)
@@ -2720,11 +3039,11 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                     x = x_at(min(ticks + step // 2, (ticks + end_ticks) // 2))
                     for _ in range(3):  # FL can show a passing status ("Finalizing") for a moment
                         shown = view.stable_hint(x, head_y)
-                        if hint_ticks(shown, ppq, ppb) is not None or " for " in shown:
+                        if hint_ticks(shown, ppq, bars) is not None or " for " in shown:
                             break
                         time.sleep(0.4)
-                    if hint_ticks(shown, ppq, ppb) is None:
-                        raise FLStudioError(f"Track {view.track} isn't free at {tick_text(ticks, ppq, ppb)} "
+                    if hint_ticks(shown, ppq, bars) is None:
+                        raise FLStudioError(f"Track {view.track} isn't free at {tick_text(ticks, ppq, bars)} "
                                             f"(FL's hint: {shown!r}); nothing made.")
             view.zoom_in(1, need * scale)
             if len(clip) > 2:
@@ -2733,6 +3052,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
 
             # Create it: the control as last tweaked, the time selection as its range
             tweaked = fl_request("tweak", param=param, value=clip[0][1], **args)
+            selection = fl_request("song_state")["selection_beats"]  # the playlist's, now it has the focus
             fl_request("time_selection", start=start / ppq, end=end_ticks / ppq)
             try:
                 last_tweaked_item(CREATE_CLIP_ROW)
@@ -2753,15 +3073,22 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
             # Bring it down to the track: it went on the first track free over its range
             fl_request("playlist_view")  # the playlist takes the keys
             view.__dict__.pop("x_ticks", None)  # in case the view moved
+            top, bottom = view.row_again()
+            head_y = top + round(3 * scale)
             head_x = x_at(start + min(end_ticks - start, ppq) // 2)
             press_keys(VK_SHIFT, VK_C)
             time.sleep(0.15)
-            length = end_ticks - start
-            for _ in range(view.track):
+            length, unmoved = end_ticks - start, fl_request("undo_state")
+            for move in range(view.track):
                 if view.clip_at(head_x, head_y) == (start, length):
                     break
                 press_keys(VK_SHIFT, VK_DOWN)
                 time.sleep(0.15)
+                if move == 0 and history_added(unmoved) == 0:  # FL missed the keys: once more
+                    fl_request("playlist_view")
+                    time.sleep(0.3)
+                    press_keys(VK_SHIFT, VK_C)
+                    time.sleep(0.15)
             else:
                 raise FLStudioError(f"Couldn't bring the new clip to track {view.track}.")
 
@@ -2772,14 +3099,14 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                 inside, outside = (middle, outside) if " for " in view.stable_hint(head_x, middle) else (inside, middle)
             body_top, body_bottom = outside + 0.5, bottom - 0.5
             y_of = lambda value: round(body_bottom - value * (body_bottom - body_top))
-            point_hint = lambda k, n, ticks: f"Point {k}/{n}: {tick_text(ticks, ppq, ppb)}"
+            point_hint = lambda k, n, ticks: f"Point {k}/{n}: {tick_text(ticks, ppq, bars)}"
 
             def on_point(shown, expected):
                 """Over a point FL's hint is "Point k/n: time", or for controls with a value text
                 (mixer volume: "0.0dB") that text; elsewhere a time or a tension handle"""
                 if shown.startswith("Point "):
                     return shown == expected
-                return bool(shown) and hint_ticks(shown, ppq, ppb) is None and " for " not in shown
+                return bool(shown) and hint_ticks(shown, ppq, bars) is None and " for " not in shown
 
             def point_menu(x, y, expected):
                 shown = view.stable_hint(x, y)
@@ -2796,7 +3123,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                 time.sleep(0.1)
                 menu_keys(["down"] * (CURVES.index(curve) + 1))
                 press_keys(VK_RETURN)
-                if wait_for(popups, lambda p: not p, 1.5):
+                if not menus_closed():
                     raise FLStudioError(f"The point's menu stayed open setting point {k}'s curve.")
 
             def handle_y(k, x, guess):
@@ -2849,7 +3176,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                     click(x, off, "right", held=(VK_SHIFT,))
                     shown = view.stable_hint(x, y)
                     found = POINT_HINT.match(shown)
-                    landed = hint_ticks(found[3], ppq, ppb) if found and found[1] == str(k) else None
+                    landed = hint_ticks(found[3], ppq, bars) if found and found[1] == str(k) else None
                     if again or landed in (None, ticks):
                         break
                     # FL put it a tick or so off: undo it, and click once more, moved by that
@@ -2857,7 +3184,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                     x = view.nudged(x, ticks - landed)
                 n += 1
                 if not on_point(shown, point_hint(k, n, ticks)):
-                    raise FLStudioError(f"Adding a point at {tick_text(ticks, ppq, ppb)}: FL's hint shows {shown!r}.")
+                    raise FLStudioError(f"Adding a point at {tick_text(ticks, ppq, bars)}: FL's hint shows {shown!r}.")
 
             # Their values. Type in value... (the menu's last item) opens a box that takes 0-1 when
             # FL's hint names points "Point k/n", but the control's units when it shows a value
@@ -2889,7 +3216,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                     time.sleep(0.1)
                     menu_keys(["up"])
                     press_keys(VK_RETURN)
-                    if wait_for(popups, lambda p: not p, 1.5):
+                    if not menus_closed():
                         raise FLStudioError("The point's menu stayed open pasting its value.")
                     pasted.add(k)
                 shown = view.stable_hint(x, y_of(value))
@@ -2993,9 +3320,9 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
         created = name
     return with_warnings({"clip": created, "track": placed_on, "undo": steps}, warnings)
 
-def wait_for(read, done, timeout):
-    """Poll read() until done(value) or timeout; returns the last value. FL can be too busy
-    to answer for a moment (loading a plugin), so request errors are retried until timeout."""
+def wait_for(read, done, timeout, every=0.2):
+    """Poll read() (every some seconds) until done(value) or timeout; returns the last value. FL can be
+    too busy to answer for a moment (loading a plugin), so request errors are retried until timeout."""
     deadline = time.time() + timeout
     while True:
         stop_if_asked()
@@ -3006,7 +3333,7 @@ def wait_for(read, done, timeout):
         except FLStudioError:
             if time.time() > deadline:
                 raise
-        time.sleep(0.2)
+        time.sleep(every)
 
 # Plugins load the way FL's browser loads them. An instrument's .fst from the plugin
 # database, opened in FL, becomes a new channel. An effect's .fst opened that way always
@@ -3217,25 +3544,90 @@ def add_instrument(plugin: str, link: bool = False, track: bool = False):
     track. FL may open the plugin's window.
     """
     _, preset = find_preset(plugin, "Generators")
-    before = [c["name"] for c in fl_request("get_channel_names")]
     warnings = []
     if track:
         require("mouse")  # instrument_track needs it: check before adding, so a refusal leaves FL as it was
     with focus_kept(warnings):
-        open_in_fl(preset)
-        after = wait_for(lambda: [c["name"] for c in fl_request("get_channel_names")],
-                         lambda names: len(names) > len(before), 20.0)
-    if len(after) <= len(before):
-        raise FLStudioError(f"FL Studio didn't add a {preset.stem} channel within 20s.")
-    index = next((i for i, (a, b) in enumerate(zip(after, before)) if a != b), len(before))
+        index, name = open_preset(preset)
     if track:
         linked = instrument_track(str(index))
-        result = {"channel": after[index], **linked.get("result", linked)[after[index]]}
+        result = {"channel": name, **linked.get("result", linked)[name]}
         return with_warnings(result, warnings + linked.get("warnings", []))
     if not link:
-        return with_warnings(after[index], warnings)
+        return with_warnings(name, warnings)
     track = assign_free_mixer_track(str(index), warnings)
-    return with_warnings({"channel": after[index], "mixer_track": track}, warnings)
+    return with_warnings({"channel": name, "mixer_track": track}, warnings)
+
+# FL has no API to load a sample. A copy of its own Sampler or Audio Clip preset with the sample's path
+# put in, opened as an instrument's preset, does it. FL loads a file it can't read as an empty channel
+# without a word, so the file is read here first.
+SAMPLE_PRESETS = {"sampler": "Sampler/Sampler.fst", "audio": "Misc/Audio Clip.fst"}  # in FL's Generators
+SAMPLE_FORMATS = (".wav", ".wv", ".flac", ".ogg", ".mp3", ".aif", ".aiff")
+
+def sample_file(file):
+    """The sample at an absolute path, or the one in FL's packs with this name, else a name starting with
+    it, else containing it"""
+    path = Path(file.strip().strip('"'))
+    if not path.is_absolute():
+        query = path.name.lower().removesuffix(path.suffix.lower() if path.suffix.lower() in SAMPLE_FORMATS else "")
+        packs = fl_install_dir() / "Data" / "Patches" / "Packs"
+        names = {f: f.stem.lower() for f in packs.rglob("*") if f.suffix.lower() in SAMPLE_FORMATS}
+        found = ([f for f, n in names.items() if n == query] or [f for f, n in names.items() if n.startswith(query)]
+                 or [f for f, n in names.items() if query in n]) if query else []
+        if len(found) != 1:
+            shown = ", ".join(str(f.relative_to(packs)) for f in found[:15])
+            raise ValueError(f"{len(found) or 'No'} samples in FL's packs fit {file!r}"
+                             + (f": {shown}" if found else "; give another file's absolute path") + ".")
+        path = found[0]
+    if not path.is_file():
+        raise ValueError(f"There's no file {path}.")
+    if path.suffix.lower() not in SAMPLE_FORMATS:
+        raise ValueError(f"FL loads samples as {' '.join(SAMPLE_FORMATS)}, not {path.name}.")
+    audio.seconds(path)  # raises if it's no audio
+    return path
+
+def open_preset(preset):
+    """Add a channel by opening its preset in FL (the caller keeps the focus); returns (index, name)"""
+    names = lambda: [c["name"] for c in fl_request("get_channel_names")]
+    before = names()
+    more = lambda now: len(now) > len(before)
+    try:
+        open_in_fl(preset)
+        after = wait_for(names, more, 20.0, every=0.05)
+        if not more(after):
+            raise FLStudioError(f"FL Studio didn't add a {preset.stem} channel within 20s.")
+    except StoppedByUser:
+        if more(wait_for(names, more, 5.0, every=0.05)):  # FL adds it all the same
+            move_history(1, undo=True)
+        raise
+    index = next((i for i, (a, b) in enumerate(zip(after, before)) if a != b), len(before))
+    return index, after[index]
+
+def add_sample_channel(sample, kind, name):
+    """Add a channel (kind: SAMPLE_PRESETS) with a sample, FL's focus kept by the caller; returns (index, name)"""
+    template = plugin_database_dirs()[1] / "Generators" / SAMPLE_PRESETS[kind]
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)[:100].strip(". ") or "Sample"
+    with tempfile.TemporaryDirectory() as folder:
+        preset = Path(folder) / f"{'_' * Path(stem).is_reserved()}{stem}.fst"  # FL names the channel after it
+        preset.write_bytes(flp.sample_preset(template.read_bytes(), sample))
+        index, shown = open_preset(preset)
+    if shown != name:
+        fl_request("set_channel", channel=index, name=name)
+    return index, name
+
+def add_sample(file: str, name: str = "", link: bool = False):
+    """
+    Add a Sampler channel with an audio file, to play from patterns (place_audio puts one in the playlist).
+    file: absolute path, or a sample's name in FL's packs, its start or a part (e.g. "808 kick").
+    name: the channel's (default: the file's). link: also route it to a free mixer track (FL's Ctrl+L).
+    Returns the channel's name, or {channel, mixer_track} with link.
+    """
+    sample, warnings = sample_file(file), []
+    with focus_kept(warnings):
+        index, name = add_sample_channel(sample, "sampler", name.strip() or sample.stem)
+    if not link:
+        return with_warnings(name, warnings)
+    return with_warnings({"channel": name, "mixer_track": assign_free_mixer_track(str(index), warnings)}, warnings)
 
 def effect_names(index):
     """{slot: plugin} of a mixer track's effects"""
@@ -3243,19 +3635,24 @@ def effect_names(index):
 
 def channel_on_track(index, selected, warnings):
     """A channel on mixer track index (the selected one first) for FL's browser to load an
-    effect through, and the track to route it back to when none was on it (then the
-    selected channel is routed there for the moment)"""
+    effect through, and the track to route it back to when none was on it: then one (the
+    selected one first) is routed there for the moment. Never an instrument track's channel: FL
+    moves its mixer track's effects along with it, so the new one would leave with it too."""
     on_track = fl_request("channels_on", track=index)
     if on_track:
         return (selected if selected in on_track else on_track[0]), None
-    try:
-        info = fl_request("get_channel", channel=selected, fields=["info"])
-    except FLStudioError as error:
-        raise FLStudioError(f"FL's browser loads effects through a selected channel, and there's none to use: {error}") from error
-    fl_request("set_channel", channel=selected, mixer_track=index)
-    warnings.append(f"No channel was on mixer track {index}, so {info['name']} was routed there for the "
+    plain = sorted((link for link in fl_request("instrument_link") if not linked(link)),
+                   key=lambda link: link["index"] != selected)
+    channel = next((link for link in plain if fl_request("get_channel", channel=link["index"], fields=["info"])["type"]
+                    != "AutoClip"), None)
+    if channel is None:
+        raise FLStudioError(f"FL's browser loads effects through a channel on the mixer track; {index} has none, and "
+                            "no channel can be routed there for the moment (instrument tracks would take the effect "
+                            "along): add a channel that isn't one.")
+    fl_request("set_channel", channel=channel["index"], mixer_track=index)
+    warnings.append(f"No channel was on mixer track {index}, so {channel['name']} was routed there for the "
                     "moment (FL's browser loads onto the selected channel's track): 3 undo steps.")
-    return selected, info["mixer_track"]
+    return channel["index"], channel["mixer_track"]
 
 def replace_effect(index, slot, same, warnings):
     """Load the browser's selected effect over a mixer slot's (FL in front, the browser at the
@@ -3316,8 +3713,8 @@ def add_effect(plugin: str, track: str, slot: int | None = None):
     (folders passed are closed); FL then comes to the front for about a second to load it
     (longer if it must reread its browser for a new plugin), first closing every open mixer
     effect window (about half a second each).
-    Adding selects a channel on that mixer track for a moment; with none there, one is routed
-    there and back (3 undo steps).
+    Adding selects a channel on that mixer track for a moment; with none there, one that isn't an
+    instrument track is routed there and back (3 undo steps).
     """
     parts, _ = find_preset(plugin, "Effects")
     if not plugin_database_dirs()[0].joinpath(*parts).exists():
@@ -3363,9 +3760,14 @@ def add_effect(plugin: str, track: str, slot: int | None = None):
                 # Routed only now, so a failed walk leaves no routing undo steps behind
                 channel, route_back = channel_on_track(index, previous["channel"], warnings)
                 fl_request("select", channel=channel)
+                start = fl_request("undo_state")
                 browser_enter()
-                after = wait_for(lambda: effect_names(index), lambda n: len(n) > len(used), 15.0)
+                after = wait_for(lambda: effect_names(index), lambda n: n != used, 15.0)
                 new = [s for s in after if s not in used]
+                if after != used and not new:  # a window close_effect_windows didn't know was open
+                    move_history(history_added(start) or 1, undo=True)
+                    raise FLStudioError(f"FL replaced an effect with {name} instead of adding it; that was undone. "
+                                        f"Close mixer track {index}'s effect windows and try again.")
             else:
                 new = [slot] if replace_effect(index, slot, used[slot].lower() == name.lower(), warnings) else []
     finally:
@@ -3373,6 +3775,146 @@ def add_effect(plugin: str, track: str, slot: int | None = None):
     if not new:
         raise FLStudioError(f"FL Studio didn't load {name} within 15s." + "".join(f" {p}" for p in problems))
     return with_warnings(new[0], warnings + problems)
+
+# No API moves or deletes an effect. In the mixer's list of the current track's slots, Shift+wheel over a
+# slot swaps it with the one below or above, and a slot's arrow opens its menu. Its rows differ by plugin
+# but end the same way above its first section header: Replace, Delete..., a separator, Patcherize,
+# Patcherize all. Headers are bands of one color. Sizes: px at 100% scaling.
+FX_ARROW_X = 10.4  # from the list's left
+FX_HEADERS = 3  # at least, in every effect's menu
+FX_BOXES = ("TMsgForm", "TNameEditForm")
+
+def slot_effects(index):
+    """What each effect slot of a mixer track holds: (plugin, its name, whether it's on), or None"""
+    effects = fl_request("get_mixer_track", track=index)["effects"]
+    held = {e["slot"]: (e["plugin"], e.get("name"), e["on"]) for e in effects}
+    return [held.get(slot) for slot in range(MIXER_SLOTS)]
+
+@contextlib.contextmanager
+def slot_list(index, warnings):
+    """FL in front, showing mixer track index's effect slots; yields spot(slot, arrow=False): (x, y) on
+    the slot, or on its menu's arrow. The mixer is put back afterwards."""
+    previous = fl_request("select")["mixer_track"]
+    with Exits() as exits:
+        exits.enter_context(fl_in_front(warnings))
+        exits.enter_context(cursor_kept())
+        exits.callback(warn_if_fails, warnings, f"Couldn't make mixer track {previous} the current one again",
+                       fl_request, "select", mixer_track=previous)
+        view = fl_request("mixer_view", src=index, dst=index)
+        if not view["visible"]:
+            exits.callback(warn_if_fails, warnings, "Couldn't hide the mixer again",
+                           fl_request, "mixer_view", hide=True)
+        form = mixer_form(view["src"])
+        panels = [rect for _, cls, _, rect, visible in child_windows(form) if visible and cls == "TVectorPanel"]
+        # The slot list is a panel over the lower one of the track's, as wide
+        inner = [p for p in panels for q in panels if (p[0], p[2]) == (q[0], q[2]) and q[1] < p[1] and p[3] < q[3]]
+        if len(inner) != 1:
+            raise FLStudioError("Couldn't find the mixer's effect slots (its layout differs).")
+        left, top, right, bottom = inner[0]
+        clear, scale = exits.enter_context(uncovered(form, warnings)), window_dpi(form) / 96
+
+        def spot(slot, arrow=False):
+            x, y = left + FX_ARROW_X * scale, top + (bottom - top) * (slot + 0.5) / MIXER_SLOTS
+            # Checked at the arrow: over a plugin's name the hint can be its latency
+            named = lambda hint: re.search(rf"\bslot {slot + 1}\b", hint)
+            hint = wait_for(lambda: hint_at(x, y, clear), named, 1, every=0.05)  # (late in a mixer just shown)
+            if not named(hint):
+                raise FLStudioError(f"Couldn't find effect slot {slot} in the mixer (FL's hint there: {hint!r}).")
+            return (x if arrow else (left + right) // 2), y
+        yield spot
+
+def effect_in(track, slot):
+    """(mixer track number, its slot_effects) after checking that slot holds an effect"""
+    index = fl_request("get_mixer_track", track=track)["index"]
+    effects = slot_effects(index)
+    if not 0 <= slot < MIXER_SLOTS or effects[slot] is None:
+        raise ValueError(f"Mixer track {index} has no effect in slot {slot}; it has {effect_names(index) or 'none'}.")
+    return index, effects
+
+@contextlib.contextmanager
+def undone_on_error(changed):
+    """If what's inside fails, undo what it added to FL's history. changed() tells how many steps that is when
+    the history can't."""
+    start = fl_request("undo_state")
+    try:
+        yield
+    except BaseException:
+        with stop_later():
+            added = history_added(start)
+            steps = int(changed()) if added is None else added
+            if steps:
+                move_history(steps, undo=True)
+        raise
+
+def move_effect(track: str, slot: int, to: int):
+    """
+    Move an effect of a mixer track to another slot (0-9), with the mouse; those between move over by
+    one, as in FL. track: as get_mixer_track. Returns the track's {slot: plugin}. One undo step per
+    slot moved. The mixer comes to the front for about a second.
+    """
+    require("mouse", "focus")
+    index, effects = effect_in(track, slot)
+    if not 0 <= to < MIXER_SLOTS or to == slot:
+        raise ValueError(f"to: another slot, 0-{MIXER_SLOTS - 1}.")
+    warnings, step, stages = [], 1 if to > slot else -1, [list(effects)]  # stages: the slots after each move
+    moves = lambda: next((n for n, stage in enumerate(stages) if stage == slot_effects(index)), 0)
+    with undone_on_error(moves), slot_list(index, warnings) as spot:
+        for at in range(slot, to, step):
+            effects[at], effects[at + step] = effects[at + step], effects[at]
+            stages.append(list(effects))
+            start = fl_request("undo_state")
+            turn_wheel(*spot(at), -step, held=(VK_SHIFT,))
+            # (two alike look the same after they've changed places: then only FL's history tells)
+            moved = lambda: slot_effects(index) == effects and history_added(start) != 0
+            if not wait_for(moved, bool, 1.5, every=0.05):
+                raise FLStudioError(f"FL didn't move the effect from slot {at} to {at + step}; its moves were undone.")
+    return with_warnings(effect_names(index), warnings)
+
+def delete_row(rect):
+    """The y of Delete's middle in the open menu of an effect slot, told by the headers and the separator below it"""
+    left, top, _, bottom = rect
+    # Left of the icons (a menu too tall for the screen goes on in a second column)
+    runs = color_runs(screen_colors(left + round(3 * menu_scale()), range(top, bottom)))
+    headers = [run for run in runs if abs(run[1] - run[0] - menu_px("h")) <= 2]
+    if len(headers) >= FX_HEADERS and all(close_color(run[2], headers[0][2]) for run in headers):
+        header = headers[0][0]
+        line = header - menu_px("rr") - menu_px("s") / 2
+        if any(run[1] - run[0] <= 3 and abs((run[0] + run[1]) / 2 - line) <= 2 for run in runs):
+            return top + header - row_middle("srr")
+    raise FLStudioError("The effect's menu isn't as expected; nothing was chosen.")
+
+def remove_effect(track: str, slot: int):
+    """
+    Delete the effect in a mixer track's slot (0-9), with the mouse (undo brings it back with its
+    settings). track: as get_mixer_track. Returns the deleted plugin's name. The mixer comes to the
+    front for about 2 s.
+    """
+    require("mouse", "focus")
+    index, effects = effect_in(track, slot)
+    warnings, before = [], list(effects)
+    removed, effects[slot] = effects[slot], None
+    with undone_on_error(lambda: slot_effects(index) != before), slot_list(index, warnings) as spot:
+        try:
+            click(*spot(slot, arrow=True))
+            menus = wait_for(popups, bool, 1.5, every=0.05)
+            if not menus:
+                raise FLStudioError("The effect's menu didn't open.")
+            time.sleep(0.2)  # drawn
+            rect = window_rect(menus[0])
+            click(rect[0] + MENU_ITEM_X * menu_scale(), delete_row(rect))
+            try:
+                if not wait_for(lambda: foreground_class() == "TMsgForm", bool, 1.5, every=0.05):
+                    if box := open_box():
+                        close_window(box)
+                    raise FLStudioError("FL didn't ask to confirm deleting the effect.")
+                press_keys(VK_RETURN)
+            finally:
+                menus_closed()
+        finally:
+            close_boxes(FX_BOXES)
+        if not wait_for(lambda: slot_effects(index) == effects, bool, 2, every=0.05):
+            raise FLStudioError(f"FL didn't delete just the effect in slot {slot}; what changed was undone.")
+    return with_warnings(removed[1] or removed[0], warnings)
 
 # Sidechain ducking the way a user does it in FL 2025: no API sets a route's sidechain flag
 # (mixer.setRouteTo makes normal sends) or a Fruity Limiter's SIDECHAIN input (not one of its
@@ -3383,14 +3925,13 @@ def add_effect(plugin: str, track: str, slot: int | None = None):
 # input number"); its right-click menu lists "(none)", then the tracks that sidechain into the
 # Limiter's track, one row each (FL's API keys don't work in it). Sizes: px at 100% scaling.
 LIMITER = "Fruity Limiter"
-MIXER_STRIP = 45.6  # an insert strip's width (57 px at 125%)
+MIXER_STRIP = 44.8  # an insert strip's width, about (FL rounds it: 44 px at 100%, 56 at 125%)
 SEND_SWITCH_X = 0.53  # the send switch's middle across its strip, from the strip's left
 SEND_ROW_UP = 30  # the send switches' middle above the top of the mixer's scroll bar
 SEND_ROW_UP_NO_BAR = 41  # above the strips' bottom when every insert fits (no scroll bar)
 SEND_ROW_SEARCH = (0, 4, -4, 8, -8, 12, -12, 16, -16)  # px tried around that
 ROUTE_MENU = ("route", "route only", None, "sidechain", "sidechain only")  # None: a separator
-ROUTE_MENU_SIZE = (167.2, 2 * SNAP_MENU_EDGE + 4 * MENU_ROW_EXACT + SNAP_MENU_SEP)  # 209x101 px at 125%
-ROUTE_MENU_SLACK = 4
+ROUTE_MENU_WIDTH, ROUTE_MENU_SLACK = 167.2, 8
 SIDECHAIN_HINT = "Sidechain input number"
 SIDECHAIN_SPOT = (258, 19)  # the selector's middle, left of and above its window's bottom right corner
 SIDECHAIN_AREA = (360, 40)  # searched (from that corner) when it isn't at the spot
@@ -3399,25 +3940,12 @@ SELECTOR_HALF = (16, 10)  # around the selector's middle: its look is compared b
 DUCK_DEFAULTS = {"Comp threshold": "-24dB", "Comp ratio": "4:1", "Comp attack time": "1ms",
                  "Comp release time": "150ms"}  # for a Limiter the tool adds
 
-def menu_item(rect, scale, items):
-    """The highlighted item of an open FL popup menu (items: its rows from the top, None for a
-    separator), or None"""
-    band = menu_highlight(rect, scale)
-    if band is None:
-        return None
-    middle, y = (band[0] + band[1]) / 2 - rect[1], SNAP_MENU_EDGE * scale
-    for item in items:
-        height = (SNAP_MENU_SEP if item is None else MENU_ROW_EXACT) * scale
-        if item is not None and y <= middle < y + height:
-            return item
-        y += height
-    return None
-
+@stop_later()
 def escape_menu():
     """Close an FL popup menu that FL's API can't close (Esc), then any other (close_boxes)"""
     if popups() and fl_is_in_front():
         press_keys(VK_ESCAPE)
-        wait_for(popups, lambda p: not p, 1.0)
+        menus_closed()
     close_boxes()
 
 def mixer_form(name):
@@ -3455,16 +3983,23 @@ def send_switch(form, clear, view, dst):
     if spot is None:
         raise FLStudioError(f"Couldn't find the mixer's send switches (hints there: {list(dict.fromkeys(seen))[:8]}).")
     x, y = spot
-    name, step, ends = target(x, y), 3 * scale, []
-    for sign in (-1, 1):  # that switch's edges, for its middle
-        end = x
-        while abs(end + sign * step - x) < pitch / 2 and target(end + sign * step, y) == name:
-            end += sign * step
-        ends.append(end)
-    middle = sum(ends) / 2
-    strips, k = {}, -int((middle - left) // pitch)
+
+    def switch_middle(x):
+        """The middle of the switch at x, from its edges"""
+        name, step, ends = target(x, y), 3 * scale, []
+        for sign in (-1, 1):
+            end = x
+            while abs(end + sign * step - x) < pitch / 2 and target(end + sign * step, y) == name:
+                end += sign * step
+            ends.append(end)
+        return sum(ends) / 2
+    middle = switch_middle(x)
+    strips, k, measure = {}, -int((middle - left) // pitch), 4
     while middle + k * pitch < right:
-        strips[k] = target(middle + k * pitch, y)
+        x = middle + k * pitch
+        strips[k] = target(x, y)
+        if strips[k] and k >= measure:  # the strips' real width, before the difference adds up
+            pitch, measure = (switch_middle(x) - middle) / k, 4 * k
         k += 1
     found = [k for k, name in strips.items() if name == view["dst"]]
     if found and (len(found) > 1 or view["shared"] > 1):
@@ -3509,13 +4044,13 @@ def pick_sidechain_route(x, y, done):
             raise FLStudioError("The send switch's menu didn't open; nothing changed.")
         time.sleep(0.1)  # drawn
         rect = window_rect(menus[0])
-        scale = window_dpi(menus[0]) / 96
-        size = (rect[2] - rect[0], rect[3] - rect[1])
-        if any(abs(got / scale - want) > ROUTE_MENU_SLACK for got, want in zip(size, ROUTE_MENU_SIZE)):
+        size, scale = (rect[2] - rect[0], rect[3] - rect[1]), menu_scale()
+        expected = ROUTE_MENU_WIDTH * scale, menu_px(item_parts(ROUTE_MENU))
+        if any(abs(got - want) > ROUTE_MENU_SLACK * scale for got, want in zip(size, expected)):
             raise FLStudioError(f"The send switch's menu isn't the expected one ({size[0]}x{size[1]} px); "
                                 "nothing changed.")
         for _ in range(len(ROUTE_MENU) + 1):
-            if menu_item(rect, scale, ROUTE_MENU) == "sidechain":
+            if menu_item(rect, ROUTE_MENU)[1] == "sidechain":
                 break
             menu_keys(["down"])
             time.sleep(0.1)
@@ -3527,7 +4062,7 @@ def pick_sidechain_route(x, y, done):
     except BaseException:
         close_boxes()
         raise
-    if wait_for(popups, lambda p: not p, 1.5):
+    if not menus_closed():
         close_boxes()
 
 def route_sidechain(s, d, routes, exits, warnings, done):
@@ -3556,6 +4091,12 @@ def route_sidechain(s, d, routes, exits, warnings, done):
         raise FLStudioError(f"Adding {route} removed {view['src']}'s other routes (to mixer track(s) "
                             f"{', '.join(map(str, sorted(lost)))}).")
     return shown
+
+class Exits(contextlib.ExitStack):
+    """An ExitStack that the user's Esc doesn't cut short (stop_later)"""
+    def __exit__(self, *exc):
+        with stop_later():
+            return super().__exit__(*exc)
 
 def warn_if_fails(warnings, message, call, *args, **kwargs):
     """call(*args, **kwargs); its FLStudioError becomes a warning (for putting things back)"""
@@ -3624,7 +4165,7 @@ def close_limiter(d, slot, caption, warnings):
 
 def sidechain_selector(form, clear):
     """(x, y) of the Limiter's SIDECHAIN selector (by its hint), its COMP tab shown first"""
-    scale = window_dpi(form) / 96
+    scale = menu_scale()
     tabs = [rect for _, cls, _, rect, visible in child_windows(form) if cls == "TQuickTabSelector" and visible]
     if len(tabs) != 1:
         raise FLStudioError("Couldn't find the Limiter's LIMIT/COMP tabs.")
@@ -3649,7 +4190,7 @@ def sidechain_selector(form, clear):
 def pick_input(form, clear, x, y, row_for, done):
     """Right-click the SIDECHAIN selector at (x, y) and click its menu's row row_for(inputs listed)
     (0 = (none)); returns whether the selector's look changed. done: sidechain's undo bookkeeping."""
-    scale = window_dpi(form) / 96
+    scale = menu_scale()
     half_x, half_y = SELECTOR_HALF[0] * scale, SELECTOR_HALF[1] * scale
 
     def look():
@@ -3665,8 +4206,7 @@ def pick_input(form, clear, x, y, row_for, done):
             raise FLStudioError("The Limiter's SIDECHAIN menu didn't open.")
         time.sleep(0.1)  # drawn
         left, top, right, bottom = window_rect(menus[0])
-        scale = window_dpi(menus[0]) / 96
-        inside, row = bottom - top - 2 * INPUT_MENU_EDGE * scale, MENU_ROW_EXACT * scale
+        inside, row = bottom - top - 2 * INPUT_MENU_EDGE * scale, menu_px("r")
         rows = round(inside / row)
         if rows < 1 or abs(inside - rows * row) > rows + 1:
             raise FLStudioError(f"Couldn't read the Limiter's SIDECHAIN menu ({right - left}x{bottom - top} px: "
@@ -3674,7 +4214,7 @@ def pick_input(form, clear, x, y, row_for, done):
         pick = row_for(rows - 1)
         done["sure"] = False  # (FL's undo steps for the input aren't known)
         click((left + right) // 2, top + INPUT_MENU_EDGE * scale + (pick + 0.5) * row)
-        if wait_for(popups, lambda p: not p, 1.0):
+        if not menus_closed():
             raise FLStudioError("The Limiter's SIDECHAIN menu didn't close.")
     except BaseException:
         escape_menu()
@@ -3810,7 +4350,7 @@ def sidechain(src: str, dst: str, slot: int | None = None, thr: str | None = Non
                 slot = slot["result"]
             own_steps(done, 1 if channels else 3, added=slot, channels=channels)  # as add_effect's
         values = comp_values(given, d, slot, added)
-        with contextlib.ExitStack() as exits:
+        with Exits() as exits:
             exits.enter_context(fl_in_front(warnings))
             exits.enter_context(cursor_kept())
             exits.callback(warn_if_fails, warnings, f"Couldn't make mixer track {previous} the current one again",
@@ -3867,7 +4407,6 @@ def sidechain(src: str, dst: str, slot: int | None = None, thr: str | None = Non
 INSTRUMENT_ACTIONS = {"": "assign", "a": "assign", "assign": "assign", "s": "separate", "sep": "separate",
                       "separate": "separate", "u": "separate", "unassign": "separate"}
 CHANNEL_BUTTON_X = 210  # the middle of the channel buttons, right of the rows' left edge (100%)
-LINK_MENU_PAD = 3.2  # Use existing channel menu: top + bottom border (px at 100%; rows: MENU_ROW_EXACT)
 VK_I, VK_T, VK_U = 0x49, 0x54, 0x55
 
 def linked(link):
@@ -3878,7 +4417,7 @@ def linked(link):
 
 def track_mode(track, warnings=None):
     """A playlist track's mode from FL's hint over its name: "instrument", "audio" or None (mouse)"""
-    with PlaylistMouse(track, 1, warnings=warnings) as view:
+    with PlaylistMouse(track, warnings=warnings) as view:
         try:
             view.token_y()
         finally:
@@ -3900,12 +4439,12 @@ def linked_track(link, seen, warnings=None):
     return seen[key]
 
 def history_added(start):
-    """Entries added to FL's undo history since an undo_state (or save_undo) reply; None if it
-    can't tell: the history is full (its length stops growing at UNDO_CAP) or something was undone"""
+    """Entries added to FL's undo history since an undo_state (or save_undo) reply, less those undone
+    again; None if it can't tell: the history is full (its length stops growing at UNDO_CAP), or more was undone"""
     now = fl_request("undo_state")
-    if start["position"] == now["position"] == 0 and history_length(now) < UNDO_CAP:
-        return history_length(now) - history_length(start)
-    return None
+    done = lambda state: history_length(state) - state["position"]
+    added = done(now) - done(start)
+    return added if added >= 0 and history_length(now) < UNDO_CAP else None
 
 def restore_names(links, mixer_looks=()):
     """Give channels back the names they had, and mixer tracks (if given) their names and colors:
@@ -3920,6 +4459,11 @@ def restore_names(links, mixer_looks=()):
             fl_request("set_mixer_track", track=t, name="" if look[0] == f"Insert {t}" else look[0])
         if now[1] != look[1]:
             fl_request("set_mixer_track", track=t, color=look[1])
+
+def restore_default_name(index, name):
+    """Give a channel FL's default name back ("" does), unless that isn't the name it had"""
+    if fl_request("set_channel", channel=index, name="")["name"] != name:
+        fl_request("set_channel", channel=index, name=name)
 
 def route_to_free_mixer_track(index):
     """Route a channel to the first free insert (request free_mixer_track); one undo step"""
@@ -3939,7 +4483,7 @@ def link_on_track(before, track, links, seen, warnings=None):
     start = fl_request("undo_state")
     routed = pressed = False
     try:
-        with PlaylistMouse(track, 1, warnings=warnings) as view:
+        with PlaylistMouse(track, warnings=warnings) as view:
             try:
                 top, bottom = view.row()
                 if view.mode:
@@ -3958,15 +4502,14 @@ def link_on_track(before, track, links, seen, warnings=None):
                     if len(menus) != depth:
                         raise FLStudioError("Couldn't open Track mode > Instrument track > Use existing channel in "
                                             f"playlist track {view.track}'s menu.")
-                scale = window_dpi(menus[0]) / 96
                 _, menu_top, _, menu_bottom = window_rect(menus[0])  # the newest menu is in front
-                listed = round((menu_bottom - menu_top - LINK_MENU_PAD * scale) / (MENU_ROW_EXACT * scale))
+                listed = round((menu_bottom - menu_top - menu_px("bb")) / menu_px("r"))
                 if listed != len(unlinked):
                     raise FLStudioError(f"FL lists {listed} channels to link, expected {len(unlinked)}.")
                 menu_keys(["down"] * (unlinked.index(before["index"]) + 1))
                 pressed = True
                 press_keys(VK_RETURN)
-                wait_for(popups, lambda p: not p, 1.5)
+                menus_closed()
                 if wait_for(lambda: fl_top_window("TMsgForm"), bool, 0.5):
                     press_keys(VK_ESCAPE)
                     wait_for(lambda: fl_top_window("TMsgForm"), lambda box: not box, 1.5)
@@ -4059,7 +4602,7 @@ def instrument_track(channel: str | list[str], action: str = "", track: str | li
         raise ValueError(f"Give one track per channel ({len(names)} channels, {len(tracks)} tracks).")
     links, mixer_looks = fl_request("instrument_link"), fl_request("mixer_looks")
     start = fl_request("undo_state")
-    warnings, done, steps, result, seen = [], 0, 0, {}, {}
+    warnings, done, steps, result, seen, named = [], 0, 0, {}, {}, []
     with fl_in_front(warnings), cursor_kept():
         previous = None
         try:
@@ -4098,7 +4641,17 @@ def instrument_track(channel: str | list[str], action: str = "", track: str | li
                         clear(x, y)
                         hover(x, y)
                         return fl_request("hint")["hint"]
-                    x, y = channel_button(before["name"], hint, rows, scale)
+                    # Where nothing has a hint FL keeps the last one, maybe the channel's name: make
+                    # it the filter button's
+                    left, top, _, _ = window_rect(rack)
+                    hint(left + RACK_FILTER_SPOT[0] * scale, top + RACK_FILTER_SPOT[1] * scale)
+                    try:
+                        x, y = channel_button(before["name"], hint, rows, scale)
+                    except FLStudioError:
+                        # A channel with FL's default name has an empty hint until it's given that name
+                        fl_request("set_channel", channel=before["index"], name=before["name"])
+                        named.append(before)
+                        x, y = channel_button(before["name"], hint, rows, scale)
                     click(x, y, "right")
                     menu = wait_for(popups, bool, 1.5)
                     if len(menu) != 1:
@@ -4108,12 +4661,13 @@ def instrument_track(channel: str | list[str], action: str = "", track: str | li
                     menu_keys(["right", "up"])
                     # The lit row must be the left column's last (Delete... sits above it)
                     left, top, _, bottom = window_rect(menu[0])
-                    lit, plain = screen_colors(left + 8 * scale, (bottom - 12 * scale, top + 34 * scale))
-                    if close_color(lit, plain):
+                    spots = (bottom - 12 * scale, top + 34 * scale)
+                    if close_color(*wait_for(lambda: screen_colors(left + 8 * scale, spots),
+                                             lambda colors: not close_color(*colors), 1)):  # FL may draw it late
                         raise FLStudioError(f"Couldn't reach the instrument track item in {before['name']}'s "
                                             "channel menu; nothing changed.")
                     press_keys(VK_RETURN)
-                    wait_for(popups, lambda p: not p, 1.5)
+                    menus_closed()
                 after = wait_for(lambda: fl_request("instrument_link", channel=before["index"]),
                                  lambda a: a["playlist_tracks"] != before["playlist_tracks"], 2.0)
                 added = [t for t in after["playlist_tracks"] if t not in before["playlist_tracks"]]
@@ -4142,6 +4696,8 @@ def instrument_track(channel: str | list[str], action: str = "", track: str | li
                 raise FLStudioError(f"{e} Undid the {done} channel(s) changed before it.") from e
             raise
         finally:
+            for link in named:
+                restore_default_name(link["index"], link["name"])
             if previous is not None and previous["channel"] >= 0:
                 fl_request("select", channel=previous["channel"])
     return with_warnings(result, warnings)
@@ -4241,6 +4797,277 @@ def midi_note(note, velocity=1, duration=0.01):
     print(f"Sent MIDI note {note} (off)", file=sys.stderr)
     #time.sleep(0.1)  # Small pause between messages
 
+# FL's API adds a marker, or removes the one that is at exactly that tick (whatever its type), so moving
+# and renaming take both. FL shows the special types with a suffix; the API makes only plain ones.
+SPECIAL_MARKER = re.compile(r" - (marker (loop|skip|pause)|loop|start|pattern length|unused|time signature)$")
+
+@contextlib.contextmanager
+def piano_roll_aside(warnings):
+    """The piano roll hidden meanwhile, so that FL's time selection is the playlist's"""
+    front, focus = foreground_window(), fl_request("piano_roll_aside")
+    with Exits() as exits:
+        if focus is not None:
+            show = (warn_if_fails, warnings, "Couldn't show the piano roll again as it was",
+                    fl_request, "piano_roll_aside")
+            exits.callback(*show, focus=focus)  # (the second time its focus)
+            exits.callback(lambda: fl_is_in_front() and foreground_window() != front and focus_window(front))
+            exits.callback(*show, focus=focus)
+        yield
+
+def read_markers(warnings):
+    """{tick: name} of the song's markers, in order"""
+    if fl_request("transport_state")["playing"]:
+        raise FLStudioError("The song is playing, and reading its markers moves the playhead: stop it first.")
+    with piano_roll_aside(warnings):
+        markers = fl_request("markers")
+    ticks = [tick for tick, _ in markers]
+    if ticks != sorted(set(ticks)) or ticks[:1] == [-1]:
+        raise FLStudioError(f"FL didn't tell where the song's markers are (it said {markers}).")
+    return dict(markers)
+
+def marker_bar(tick, bars):
+    bar = round(bars.position(tick), 3)
+    return int(bar) if bar == int(bar) else bar
+
+def find_marker(marker, markers, bars):
+    """The tick of the one marker in {tick: name} with that name, else a name starting with it, else at
+    that bar"""
+    found = match_names(marker, markers) or [tick for tick in markers if str(marker_bar(tick, bars)) == marker.strip()]
+    if len(found) != 1:
+        shown = [[marker_bar(tick, bars), markers[tick]] for tick in found or markers]
+        raise ValueError(f"{'Several' if found else 'No'} markers fit {marker!r}: {shown}")
+    return found[0]
+
+def song_markers(add: list[list] | None = None, marker: str = "", name: str = "", bar: float | None = None,
+                 delete: bool = False):
+    """
+    List or change the song's markers (verse, chorus, ...), in the background (an open piano roll closes
+    for a moment). add: [[bar, name], ...] (bar 1 = song start; decimals are parts of a bar). marker: one
+    to change, by its name, its start or its bar: give a new name and/or bar, or delete=true. Returns
+    [[bar, name], ...] as they are then (special ones end in their type, e.g. " - time signature"). Undo
+    steps: 1 for each added or deleted, 2 for a change. Not while playing.
+    """
+    changing = bool(name.strip()) or bar is not None
+    if bool(marker) != (changing or delete) or (changing and delete):
+        raise ValueError("To change a marker give marker and a new name and/or bar, or marker and delete=true.")
+    warnings = []
+    bars, markers = song_bars(), read_markers(warnings)
+    wanted, changes = dict(markers), []
+
+    def put(text, place, tick=None):
+        text = str(text).strip()
+        if place < 1 or not text:
+            raise ValueError(f"A marker needs a bar from 1 and a name, not {place!r}, {text!r}.")
+        tick = bars.tick(place) if tick is None else tick
+        if tick in wanted:
+            raise ValueError(f"There's a marker at bar {marker_bar(tick, bars)} already: {wanted[tick]!r}.")
+        wanted[tick] = text
+        changes.append([tick, text])
+    if marker:
+        tick = find_marker(marker, markers, bars)
+        old = wanted.pop(tick)
+        changes.append([tick, old])
+        if changing:
+            if SPECIAL_MARKER.search(old):
+                raise ValueError(f"{old!r} is a special marker, which FL's API can't make again: the user changes it.")
+            put(name or old, 1 if bar is None else bar, tick if bar is None else None)
+    for place, text in add or []:
+        put(text, float(place))
+    if changes:
+        with undone_on_error(lambda: len(read_markers(warnings).items() ^ markers.items())):
+            fl_request("toggle_markers", changes=changes)
+            now = read_markers(warnings)
+            if now != wanted:
+                raise FLStudioError("FL's markers didn't come out as asked, so that was undone: "
+                                    f"{[[marker_bar(tick, bars), text] for tick, text in now.items()]}")
+        bars = song_bars()  # (a deleted one can have changed the time signature)
+    return with_warnings([[marker_bar(tick, bars), wanted[tick]] for tick in sorted(wanted)], warnings)
+
+# No API exports a song. Ctrl+R opens Windows' save dialog (the name's ending picks the format), then
+# FL's export window, whose Start button Enter presses. FL exports what it would play (the song, its
+# time selection or the pattern), with the quality settings last used there. It creates the file at
+# once, answers no requests until it's done and closes the window then.
+EXPORT_FORMATS = (".wav", ".mp3", ".ogg", ".flac", ".m4a")
+EXPORT_FOLDER = FL_USER_DATA_DIR / "Audio" / "Rendered"  # FL's own for exports
+EXPORT_WAIT = 45.0  # s one call waits for FL: a longer export goes on, and another call picks it up
+CUT_SHORT = 0.9  # an export under this share of its expected length was probably cancelled
+
+if "exports" not in globals():
+    exports = {}  # path -> Future, until its result was returned; kept across reloads
+
+def audio_path(file):
+    """The absolute path for file: a path, or a name in FL's folder for exports; .wav is added to one
+    without an export format's ending"""
+    path = Path(file.strip())
+    if not path.is_absolute():
+        if len(path.parts) != 1:
+            raise ValueError(f"file: an absolute path, or just a name (for {EXPORT_FOLDER}), not {file!r}.")
+        path = EXPORT_FOLDER / path
+    if re.search(r'[<>:"|?*\x00-\x1f]', path.name) or not path.name or path.is_reserved():
+        raise ValueError(f"Windows doesn't allow the file name {path.name!r}.")
+    return path if path.suffix.lower() in EXPORT_FORMATS else path.with_name(path.name + ".wav")
+
+def in_background(work, *args):
+    """A Future for work(*args), in a thread that doesn't keep the server from closing"""
+    future = Future()
+
+    def run():
+        try:
+            future.set_result(work(*args))
+        except BaseException as error:
+            future.set_exception(error)
+    threading.Thread(target=run, daemon=True).start()
+    return future
+
+def cancel_export(path):
+    """Close the windows start_export opened, the top one first (the first can still be about to open), which
+    also stops FL's export, and delete what it wrote to path"""
+    give_up = time.time() + 5
+    end = time.time() + 1.5
+    while time.time() < min(end, give_up):
+        window = open_box() or fl_top_window(EXPORT_FORM)
+        if window:
+            close_window(window)
+            end = time.time() + 0.5
+        time.sleep(0.1)
+    with contextlib.suppress(OSError):  # (FL can still have it open)
+        path.unlink(missing_ok=True)
+
+def start_export(path):
+    """Have FL (in front) export what it would play now to path, a new file; returns once it has begun"""
+    try:
+        press_keys(VK_CONTROL, VK_R)
+        dialog = wait_for(lambda: fl_top_window("#32770"), bool, 5, every=0.05)
+        name = wait_for(lambda: file_name_box(dialog), bool, 2, every=0.05) if dialog else None
+        if not name or not wait_for(lambda: set_text(name, str(path)), bool, 2, every=0.05):
+            raise FLStudioError("FL's window for the exported file's name didn't open as expected.")
+        press_button(dialog, IDOK)
+        if not wait_for(lambda: foreground_class() == EXPORT_FORM, bool, 5, every=0.05):
+            box = open_box()
+            shown = f": FL shows {window_title(box)!r}" if box else ""
+            raise FLStudioError(f"FL's export window didn't open{shown}.")
+        press_keys(VK_RETURN)
+        if not wait_for(lambda: path.exists() or not exporting(), bool, 5, every=0.05):
+            raise FLStudioError("FL's export didn't start.")
+    except BaseException:
+        cancel_export(path)
+        raise
+
+def put_view_back(before):
+    """Set FL's view to before (song_view's reply) until it holds: right after an export FL can still
+    move the playhead"""
+    if not wait_for(lambda: fl_request("song_view", **before) == before, bool, 3):
+        raise FLStudioError("FL kept changing them")
+
+def begin_export(path, bars, pattern, ok):
+    """Start FL's export to path (export_audio's arguments); returns finish_export's Future"""
+    if bars and pattern:
+        raise ValueError("Give bars or pattern, not both.")
+    if not path.parent.is_dir():
+        raise ValueError(f"There's no folder {path.parent}.")
+    if path.exists() and not ok:
+        raise FLStudioError(f"{path} exists. ok=true replaces it: ask the user first unless you made it.")
+    require("focus")
+    box = open_box()
+    if box:
+        raise FLStudioError(f"FL Studio shows {window_title(box)!r}: the user has to answer it first.")
+    if fl_request("transport_state")["recording"]:
+        raise FLStudioError("FL is recording: stop it first.")
+    if fl_request("get_mixer_track", track=0)["muted"]:
+        raise FLStudioError("The Master track is muted: FL exports nothing then.")
+    if pattern:
+        view = {"mode": "pattern", "pattern": pattern}
+    else:
+        view = {"mode": "song", "selection": [song_bars().tick(bar) for bar in bar_range(bars)] if bars.strip() else []}
+    warnings = []
+    with Exits() as exits:
+        exits.enter_context(piano_roll_aside(warnings))
+        before = fl_request("song_view", **view)
+        exits.callback(warn_if_fails, warnings, "Couldn't put back the play mode, time selection, playhead "
+                       "and mixer track", put_view_back, before)
+        expected = fl_request("export_seconds")
+        if not expected:
+            raise ValueError("There's nothing to export: the song or that part of it is empty.")
+        replaced = None
+        if path.exists():
+            aside = path.with_name(f"{path.stem} (replaced {time.strftime('%Y-%m-%d %H%M%S')}){path.suffix}")
+            try:
+                replaced = path.rename(aside)
+            except OSError as error:
+                raise FLStudioError(f"{path} can't be replaced ({error.strerror}): another program has it open, or the "
+                                    "user's virus scanner protects it. Use another name, or ask them.") from None
+            exits.callback(lambda: path.exists() or replaced.rename(path))
+        started = time.time()
+        try:
+            with fl_in_front(warnings):
+                if fl_request("focus_any"):
+                    exits.callback(warn_if_fails, warnings, "Couldn't hide the channel rack again",
+                                   fl_request, "focus_any", show=False)
+                start_export(path)
+        except StoppedByUser:
+            if path.exists():  # it had begun
+                cancel_export(path)
+            raise
+        return in_background(finish_export, path, started, expected, replaced, exits.pop_all(), warnings)
+
+def finish_export(path, started, expected, replaced, exits, warnings):
+    """Wait until FL has exported to path, then put FL's view back (exits). Returns export_audio's result."""
+    with exits:  # (puts a replaced file back if FL made none with its name)
+        while exporting():
+            time.sleep(0.1)
+        # With "Split mixer tracks" on, FL makes a file for each mixer track, named after path
+        files = [path] if path.exists() else sorted(
+            file for file in path.parent.glob("*" + path.suffix)
+            if file.name.startswith(path.stem) and file.stat().st_mtime >= started)
+    if not files:
+        raise FLStudioError("FL exported nothing: was its export window closed?")
+    seconds = audio.seconds(files[0])
+    if seconds < expected * CUT_SHORT:
+        warnings.append(f"It's shorter than the about {expected:.0f} s expected: was the export cancelled?"
+                        + (f" The file it replaced is still there as {replaced.name!r}."
+                           if replaced and replaced.exists() else ""))
+    elif replaced and files == [path]:
+        try:
+            replaced.unlink()
+        except OSError as error:
+            warnings.append(f"The file it replaced is still there: {error}")
+    result = {"file": str(path)} if files == [path] else {"files": [str(file) for file in files]}
+    return with_warnings({**result, "seconds": round(seconds, 2)}, warnings)
+
+def export_audio(file: str = "", bars: str = "", pattern: str = "", ok: bool = False):
+    """
+    Export the open song to an audio file. Returns {"file", "seconds"}.
+    file: absolute path, or a name in FL's Audio\\Rendered folder (default: the song's); its ending
+    picks wav (default), mp3, ogg, flac or m4a. bars: "25-41" or one bar "25"; pattern: number, or name
+    or its start: only that. ok: true to replace an existing file.
+    Quality and "Split mixer tracks" are as last set in FL's export window. FL comes to the front for
+    about 2 s, stops playing, and answers no other tools until it's done. If a long export isn't done
+    in 45 s, the reply says so: call again with the same file for its result.
+    """
+    running = next((path for path, export in exports.items() if not export.done()), None)
+    path = running if running and not file else audio_path(file or Path(open_song()).stem or "untitled")
+    if path not in exports:
+        exports[path] = begin_export(path, bars, pattern, ok)
+    try:
+        result = exports[path].result(timeout=EXPORT_WAIT)
+    except StillRunning:
+        return f"FL is still exporting {path}. Call export_audio again with this file."
+    except BaseException:
+        del exports[path]
+        raise
+    del exports[path]
+    return result
+
+def measure_audio(file: str, start: float = 0, end: float | None = None, step: float | None = None):
+    """
+    How loud a WAV file is. Returns {"seconds", "peak_db" (0 = full scale), "lufs" (integrated
+    loudness), "clipped" (samples at full scale, if any)}.
+    file: absolute path, or a name in FL's Audio\\Rendered folder (export_audio's). start, end: seconds,
+    to measure only that part. step: seconds; adds "levels", the RMS dB of each step (up to 400), e.g.
+    0.05 to see ducking.
+    """
+    return audio.measure(audio_path(file), start, end, step)
+
 def after_reload():
     """Run by reload_server after reloading this module: also reload the FL script's request handlers"""
     try:
@@ -4250,10 +5077,12 @@ def after_reload():
 
 TOOLS = [
     list_midi_ports, play, pause, stop, record, change_tempo, get_tempo, get_fl_log,
-    get_pattern_names, get_channel_names, get_channel, get_pattern, get_all_patterns, get_notes, add_notes, remove_notes, replace_notes, undo, redo, save,
+    get_pattern_names, get_channel_names, get_channel, get_pattern, get_all_patterns, get_notes, add_notes,
+    remove_notes, replace_notes, undo, redo, save,
     set_permissions, get_mixer_track, get_plugin_params, set_plugin_param, change_preset, set_channel, set_mixer_track,
-    set_pattern, set_playlist_track, get_playlist, place_pattern, delete_clip, arrangement, record_automation, automation_clip,
-    instrument_track, add_instrument, add_effect, sidechain, send_melody, send_midi_note,
+    set_pattern, set_playlist_track, get_playlist, place_pattern, place_audio, delete_clip, arrangement,
+    song_markers, record_automation, automation_clip, instrument_track, add_instrument, add_sample, add_effect,
+    move_effect, remove_effect, sidechain, send_melody, send_midi_note, export_audio, measure_audio,
 ]
 
 # A tool's description is its docstring, sent whenever the tools load: drop the indentation
