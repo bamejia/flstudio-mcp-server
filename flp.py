@@ -24,6 +24,7 @@ NEW_CHANNEL, NEW_PATTERN, NEW_ARRANGEMENT = 64, 65, 99
 CURRENT_ARRANGEMENT = 100
 MARKER = 148  # its place in ticks, its type in the top byte
 THREE_BYTES = 172  # FL 25.2's own, the one id that breaks the size rule
+OLD_CHANNEL_NAME = 192  # in presets older than FL 12
 PATTERN_NAME, SAMPLE, VERSION, MARKER_NAME = 193, 196, 199, 205
 PLUGIN, CHANNEL_NAME = 201, 203  # also a mixer effect's, later on
 PLUGIN_DATA = 213
@@ -104,6 +105,11 @@ class Bars:
         start, length = self.span(bar)
         return bar + (tick - start) / length
 
+    def tick(self, position):
+        """The tick of a bar number, its decimals a part of that bar (rounded to a tick)"""
+        start, length = self.span(int(position))
+        return start + round(position % 1 * length)
+
 
 @dataclass
 class Marker:
@@ -162,15 +168,17 @@ class Project:
         return Bars([(first, bar, self.ppq * 4 * beats // unit) for first, bar, beats, unit in signatures])
 
 
+def fixed_size(event):
+    """The size of an event's value, for ids below 192"""
+    return 3 if event == THREE_BYTES else (1, 2, 4)[event // 64]
+
 def events(data, position):
     """The (id, value) events from position on; values of 192 and up are bytes, the others numbers"""
     while position < len(data):
         event = data[position]
         position += 1
-        if event == THREE_BYTES:
-            size = 3
-        elif event < 192:
-            size = (1, 2, 4)[event // 64]
+        if event < 192:
+            size = fixed_size(event)
         else:  # the count: 7 bits per byte, the lowest first; the top bit says another byte follows
             size = shift = 0
             more = True
@@ -182,6 +190,28 @@ def events(data, position):
         value = data[position:position + size]
         yield event, value if event >= 192 else int.from_bytes(value, "little")
         position += size
+
+def event_bytes(event, value):
+    """An event as a file has it (events reads it)"""
+    if event < 192:
+        return bytes([event]) + value.to_bytes(fixed_size(event), "little")
+    count, size = bytearray(), len(value)
+    while size > 0x7F:
+        count.append(size & 0x7F | 0x80)
+        size >>= 7
+    return bytes([event, *count, size]) + value
+
+def sample_preset(preset, sample):
+    """One of FL's own channel presets (.fst: a Sampler or audio clip, its bytes) with a sample file in it"""
+    start = 8 + struct.unpack_from("<I", preset, 4)[0] + 8
+    body = b""
+    for event, value in events(preset, start):
+        if event == VERSION:
+            value = b"20.0.0\0"  # texts are UTF-16 from FL 12 on
+        elif event == OLD_CHANNEL_NAME:  # FL names the channel after the preset's file; a sample comes here
+            event, value = SAMPLE, f"{sample}\0".encode("utf-16-le")
+        body += event_bytes(event, value)
+    return preset[:start - 4] + struct.pack("<I", len(body)) + body
 
 def text(value):
     return value.decode("utf-16-le", "replace").rstrip("\0").strip()
