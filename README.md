@@ -257,8 +257,6 @@ and temporarily rename the target playlist track. They put all of this back when
   (under `Documents`, also on OneDrive). For a project saved somewhere else, give `get_playlist`
   its full path as `file`; `get_notes` then reads the piano roll instead.
 - Songs saved by FL Studio's trial version, or by versions before 20, can't be read from the file.
-- `place_pattern`, `delete_clip` and `automation_clip` count bars in the song's first time
-  signature; after a time signature change their bars differ from FL's (and `get_playlist`'s).
 - Note tools and mouse tools take FL's focus for a moment, and they take seconds: about
   2.5 s to place a clip, 4-8 s for an arrangement action, about 4 s to add an effect (FL is
   in front for only 0.5-2 s of that, plus about half a second per open mixer effect window).
