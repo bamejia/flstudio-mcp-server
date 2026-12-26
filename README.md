@@ -6,10 +6,11 @@ FL Studio on Windows. It can:
 - read and edit piano roll notes;
 - read a whole song, also one that isn't open: the playlist's clips and the notes;
 - change channels, mixer tracks, patterns, plugin settings and presets;
-- add instruments and effects;
-- place pattern clips and manage arrangements;
+- add instruments, audio samples and effects, and move or delete effects;
+- place pattern and audio clips, and manage markers and arrangements;
 - duck one mixer track from another (sidechain);
-- record automation and make automation clips.
+- record automation and make automation clips;
+- export the song to an audio file and measure how loud it is.
 
 It talks to FL Studio through a MIDI controller script that runs inside FL, connected over a
 loopMIDI virtual MIDI port. It uses FL's scripting API wherever the API can do the job, then
@@ -18,7 +19,7 @@ FL's keyboard shortcuts. The mouse is the last resort, used only when you allow 
 ## How it works
 
 ```
-MCP client  <-- stdio -->  trigger.py (fl_tools.py, fl_bridge.py, flp.py)
+MCP client  <-- stdio -->  trigger.py (fl_tools.py, fl_bridge.py, flp.py, audio.py)
                                 |
                      loopMIDI port "loopMIDI Port" (both directions)
                                 |
@@ -139,7 +140,6 @@ Tags:
   effects, sends and routed channels.
 - `get_plugin_params(channel | track+slot, name_filter, limit)`: the parameters of a channel's
   plugin or a mixer effect.
-
 - `get_playlist(bars, track, arr, file)`: where each clip plays, per track, in bars; also
   markers, time signatures and other arrangements. It shows the project as last saved, and
   warns if FL has newer changes. `file` reads another song.
@@ -165,11 +165,13 @@ Tags:
 - `sidechain(src, dst, slot, thr, ratio, att, rel, knee, input)`: duck mixer track `dst` from
   `src` (for example the bass from the kick) with a Fruity Limiter, which it adds if there is
   none. [F] [M]
+- `move_effect(track, slot, to)` / `remove_effect(track, slot)`: move an effect to another slot of its
+  mixer track, or delete it. [F] [M]
 - `undo(steps)` / `redo(steps)`: move through FL's undo history.
 - `save(ok)`: save the project over its own file, in the background. Without `ok` it only saves
   files with "claude" in their name; the assistant should ask you before it saves over yours.
 
-**Plugins**
+**Plugins and samples**
 - `add_instrument(plugin, link, track)`: add a channel with an instrument from FL's plugin
   database. It can also route the channel to a free mixer track, or make it an instrument
   track ([M]). [F]
@@ -177,13 +179,18 @@ Tags:
   replace the effect in a slot. FL's browser is walked to the plugin in the background; FL
   comes to the front for about a second to load it, first closing any open mixer effect
   windows (FL would load the new effect over the last one focused). [F]
+- `add_sample(file, name, link)`: add a Sampler channel with an audio file, given by its path, or by
+  name if it's one of the samples that come with FL. [F]
 
 **Playlist, arrangements, instrument tracks** [F] [M]
 - `place_pattern(pattern, bar, track)`: place a pattern clip in the playlist.
+- `place_audio(clip, bar, track)`: place an audio clip, one the song has or a new one from a file.
 - `delete_clip(bar, track)`: delete the clip at a time on a track.
 - `arrangement(action, name)`: list, add, clone, rename, delete or switch arrangements.
 - `instrument_track(channel, action, track)`: link channels to a playlist track and a mixer
   track, or unlink them.
+- `song_markers(add, marker, name, bar, delete)`: list, add, rename, move or delete the song's markers.
+  It works in the background, without the mouse.
 
 **Automation**
 - `record_automation(param, points, channel | track+slot, ok)`: record automation by playing
@@ -194,11 +201,18 @@ Tags:
   playlist automation clip with points, curves and tension. If anything fails, everything is
   undone. [F] [M]
 
+**Export**
+- `export_audio(file, bars, pattern, ok)`: export the song, some of its bars or one pattern to a WAV, MP3,
+  OGG, FLAC or M4A file, with the quality last set in FL's export window. It only replaces an existing
+  file with `ok`. [F]
+- `measure_audio(file, start, end, step)`: how loud a WAV file is: its peak, its loudness (LUFS),
+  whether it clips, and its level over time.
+
 **Server and diagnostics**
 - `set_permissions(mouse, focus)`: switch the focus and mouse permissions (see below).
 - `get_fl_log(lines, contains, clear)`: recent `print()` output and errors from the FL script.
-- `reload_server()`: reload `fl_bridge.py`, `flp.py`, `fl_tools.py` and FL's `mcp_handlers.py`
-  after you edit them, without a restart.
+- `reload_server()`: reload `fl_bridge.py`, `flp.py`, `audio.py`, `fl_tools.py` and FL's
+  `mcp_handlers.py` after you edit them, without a restart.
 - `list_midi_ports()`: the MIDI output port names.
 
 **Older MIDI-note tools** (prefer `add_notes`)
@@ -271,8 +285,11 @@ and temporarily rename the target playlist track. They put all of this back when
 - Channel color changes can't be undone.
 - `send_melody` takes at most 127 notes, at 0.1-beat resolution, and records into the pattern.
   Use `add_notes` instead.
-- The mouse tools were tested on two monitors at 125% scaling. They read FL's English hint
-  and menu texts. Other scalings and FL languages are untested.
+- The mouse tools were tested at display scalings from 100% to 225%, also with two monitors at
+  different ones. FL's own GUI scaling option (other than "System") is untested. The tools read FL's
+  English hint and menu texts, so other FL languages may not work.
+- While FL exports, it answers no other tools. If a virus scanner protects the export folder,
+  `export_audio` can't replace a file there: use a new name.
 - New tools or changed tool parameters need an MCP client restart; `reload_server` only
   reloads the code of existing tools. Changes to `trigger.py` need a client restart, and
   changes to `device_test.py` need the script reloaded in FL's MIDI Settings.
@@ -317,8 +334,8 @@ Combos that FL already uses are switched off and reported in FL's View > Script 
 
 ## Development
 
-- After editing `fl_bridge.py`, `flp.py`, `fl_tools.py` or `fl-studio-script\mcp_handlers.py`, call
-  `reload_server`. A file with a syntax error is not loaded, and the old code keeps running.
+- After editing `fl_bridge.py`, `flp.py`, `audio.py`, `fl_tools.py` or
+  `fl-studio-script\mcp_handlers.py`, call `reload_server`. A file with a syntax error is not loaded, and the old code keeps running.
 - To try a tool before restarting the client, call it from a script in the repo's venv (it
   opens its own MIDI connection):
   `.venv\Scripts\python.exe -c "import fl_tools as t; print(t.get_tempo())"`
