@@ -275,6 +275,10 @@ def last_mixer_track():
     insert's name but no strip."""
     return min(mixer.getTrackInfo(getattr(midi, "TN_LastIns", 2)), mixer.trackCount() - 2)
 
+def req_mixer_names():
+    """The mixer tracks' names, Master first"""
+    return [mixer.getTrackName(t) for t in range(last_mixer_track() + 1)]
+
 def find_mixer_track(track):
     """Mixer track index from a number (0 = Master) or a name or its start (case-insensitive)"""
     last = last_mixer_track()
@@ -283,7 +287,7 @@ def find_mixer_track(track):
         if not 0 <= number <= last:
             raise ValueError(f"Mixer track {number} doesn't exist (0-{last})")
         return number
-    names = [mixer.getTrackName(t) for t in range(last + 1)]
+    names = req_mixer_names()
     matches = match_names(track, names)
     if len(matches) == 1 or (matches and names[matches[0]].lower() == str(track).strip().lower()):
         return matches[0]
@@ -1176,6 +1180,7 @@ REQUEST_HANDLERS = {
     "time_selection": req_time_selection,
     "song_view": req_song_view,
     "export_seconds": req_export_seconds,
+    "mixer_names": req_mixer_names,
     "focus_any": req_focus_any,
     "toggle_markers": req_toggle_markers,
     "markers": req_markers,
