@@ -29,15 +29,15 @@ from fl_bridge import (CC_TEMPO_LSB, CC_TEMPO_MSB, CC_TEMPO_REPLY_LSB, CC_TEMPO_
                        CC_TEMPO_REQUEST, FL_USER_DATA_DIR, INPUT_PORT_NAME, PIANO_ROLL_SCRIPTS_DIR,
                        VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_L, VK_R, VK_RETURN, VK_RIGHT,
                        VK_SHIFT, VK_UP, EXPORT_FORM, IDOK, FLStudioError, StoppedByUser,
-                       ensure_listener, fl_in_front, fl_install_dir, child_windows, click, cursor_kept,
+                       class_name, ensure_listener, fl_in_front, fl_install_dir, child_windows, click, cursor_kept,
                        fl_log, fl_main_window, fl_request, focus_kept, focus_window, foreground_class, hover, fl_top_window,
                        require_fl_in_front, fl_forms, fl_top_windows, open_in_fl, permissions, press_keys,
                        press_ctrl_alt_y, require, run_export_notes,
-                       save_permissions, drag, monitor_rect, screen_grab,
+                       save_permissions, drag, monitor_rect, parent_window, screen_grab,
                        screen_colors, send, tempo_replies, type_text, uncovered, window_dpi, window_rect,
                        window_title, mouse_parked, fl_is_in_front, ask_before_sound, stop_if_asked,
                        stop_later, close_window, exporting, file_name_box, foreground_window,
-                       press_button, refuse_if_exporting, set_text, turn_wheel, no_reply)
+                       press_button, refuse_if_exporting, set_text, turn_wheel, no_reply, in_view)
 
 
 def list_midi_ports():
@@ -319,7 +319,7 @@ def pick_export_notes(warnings):
 
     with cursor_kept(), uncovered(form, warnings) as clear:
         left, top, *_ = window_rect(form)
-        scale = window_dpi(form) / 96
+        scale = window_scale(form)
         x, y = left + WRENCH[0] * scale, top + WRENCH[1] * scale
         clear(x, y)
         try:
@@ -327,6 +327,7 @@ def pick_export_notes(warnings):
             menu = next(iter(wait_for(popups, bool, 1.5)), None)
             if menu is None:
                 raise FLStudioError("The piano roll's Tools menu didn't open.")
+            time.sleep(0.2)  # drawn
             left, top, right, bottom = window_rect(menu)
             scale = menu_scale()
             if (right - left < WRENCH_MENU[0] * scale
@@ -1363,14 +1364,59 @@ SNAP_MENU = ("main", None, "line", "cell", None, "none", "1/6 step", "1/4 step",
 SNAP_ITEMS = {"main": -1, "none": 3, "1/6 step": 4, "1/4 step": 5, "1/3 step": 6, "1/2 step": 7, "step": 8}
 SNAP_NONE, SNAP_STEP = SNAP_ITEMS["none"], SNAP_ITEMS["step"]
 SNAP_MENU_SLACK = 12  # px its height may differ by (FL versions, themes) and still be read
-# FL's popup menus don't grow evenly with its scaling, and not at all above 200% (measured px)
+# FL's popup menus don't grow evenly with their scaling (measured px)
 MENU_SIZES = {1: {"r": 19, "h": 16, "s": 7, "b": 2}, 1.25: {"r": 22, "h": 19, "s": 9, "b": 2},
               1.5: {"r": 25, "h": 22, "s": 9, "b": 2}, 1.75: {"r": 31, "h": 25, "s": 11, "b": 2},
-              2: {"r": 34, "h": 28, "s": 13, "b": 3}}
+              2: {"r": 34, "h": 28, "s": 13, "b": 3}, 2.5: {"r": 45, "h": 34, "s": 17, "b": 4},
+              3: {"r": 54, "h": 45, "s": 19, "b": 4}}
+CIRCLE_X = 9.2  # px (100%) into a menu: the middle of its items' circles
+MENU_EDGE_XS = 3, 4  # px into a menu: right of its border and left of its items' icons, one or both at any scaling
+CAPTION, RACK_CAPTION = 23.1, 26  # the height of FL's window captions and of the channel rack's, at 100%
+menu_scales = {}  # {FL's main window: the scaling of its menus}, once one was read
+
+def drawn_scale(size, usual):
+    """The scaling (1 = 100%) FL draws something at that is size px high, usual px at 100%"""
+    scale = size / usual
+    step = round(scale * 4) / 4  # FL's own options (bigger than 100%) and Windows' usual ones
+    return step if abs(step - scale) <= 0.04 else scale
+
+def window_scale(form):
+    """The scaling FL draws a window of its own at (1 = 100%), told by its caption: FL's Main GUI scaling option, or
+    the main monitor's scaling when FL started, on every monitor"""
+    found = next(((hwnd, rect) for hwnd, cls, _, rect, visible in child_windows(form)
+                  if cls == "TNewCaption" and visible), None)
+    if found is None:
+        return window_dpi(form) / 96
+    caption, (_, top, _, bottom) = found
+    return drawn_scale(bottom - top, RACK_CAPTION if class_name(parent_window(caption)) == "TStepSeqForm" else CAPTION)
+
+def menu_made_of(runs, sizes):
+    """Whether a menu's color runs (color_runs near its left edge) are rows, headers and separators of these sizes"""
+    fits = []
+    for above, (start, end, _), below in zip(runs, runs[1:], runs[2:]):
+        size = end - start
+        if size < 12 or size == sizes["h"]:  # (< 12: a separator's line, or what's left of one beside the lit row)
+            continue
+        size -= sum(run[1] - run[0] == 1 for run in (above, below)) * (sizes["s"] - 1) // 2
+        fits.append(size >= sizes["r"] and size % sizes["r"] == 0)
+    # (the left column of a menu with two can end above the menu's bottom)
+    return bool(fits) and (all(fits) or len(fits) > 3 and all(fits[:-1]))
 
 def menu_scale():
-    """The scaling FL draws its popup menus and its own plugins at (1 = 100%)"""
-    return min(window_dpi(fl_main_window()[0]) / 96, max(MENU_SIZES))
+    """The scaling FL draws its popup menus at (1 = 100%): FL has an option for it, usually the same as its windows'.
+    Told by the open menu (the first one opened, drawn), once while FL runs."""
+    main = fl_main_window()[0]
+    if main in menu_scales:
+        return menu_scales[main]
+    usual, menus = window_scale(main), popups()
+    left, top, _, bottom = window_rect(menus[-1]) if menus else (0, 0, 0, 0)
+    for x in MENU_EDGE_XS if menus else ():
+        runs = color_runs(screen_colors(left + x, range(top, bottom)))
+        fits = [scale for scale, sizes in MENU_SIZES.items() if menu_made_of(runs, sizes)]
+        if fits:
+            menu_scales[main] = min(fits, key=lambda scale: abs(scale - usual))
+            return menu_scales[main]
+    return usual
 
 def menu_px(parts):
     """The height in px of these parts of an FL popup menu together: r a row, h a section header, s a
@@ -1451,6 +1497,16 @@ def menu_item(rect, items):
     middle, parts = (band[0] + band[1]) / 2 - rect[1], item_parts(items)
     return middle, next((item for i, item in enumerate(items, 1) if item is not None
                          and menu_px(parts[:i]) <= middle < menu_px(parts[:i + 1])), None)
+
+def chosen_item(rect, items):
+    """(middle, item) of the item whose circle is filled in an open FL popup menu, as menu_item; Nones if it isn't
+    exactly one. The highlight can't tell it where the menu has no room beside its button: it opens under the mouse."""
+    parts = item_parts(items)
+    rows = [(menu_px(parts[:i]) + menu_px("r") / 2, item) for i, item in enumerate(items, 1) if item is not None]
+    circles, backs = (screen_colors(x, [rect[1] + middle for middle, _ in rows])
+                      for x in (rect[0] + CIRCLE_X * menu_scale(), rect[2] - round(6 * menu_scale())))
+    filled = [row for row, circle, back in zip(rows, circles, backs) if abs(sum(circle) - sum(back)) > TEXT_CONTRAST]
+    return filled[0] if len(filled) == 1 else (None, None)
 
 def menu_like(size, menu):
     """Whether a popup menu's size (px) is about that of menu: (width at 100%, menu_px's parts)"""
@@ -1536,7 +1592,8 @@ class PlaylistMouse:
         return fl_request("hint")["hint"].strip()
 
     def stable_hint(self, x, y):
-        return hint_at(x, y, self.clear)
+        """hint_at, read again while it's empty (as for a moment after a menu closed)"""
+        return wait_for(lambda: hint_at(x, y, self.clear), bool, 0.6, every=0.05)
 
     def x_of(self, ticks):
         """The x of a time in the grid (a tick's first pixel), from the times read on the ruler at
@@ -1599,11 +1656,11 @@ class PlaylistMouse:
 
     def snap_menu(self):
         """Open the playlist's own snap menu (its caption's "Snap to grid" button); returns (the
-        menu's rect, the highlighted row's middle below its top, the item there: midi.Snap_* for
+        menu's rect, the chosen row's middle below its top, the item there: midi.Snap_* for
         none to step, -1 for Main, None for others). The button is found by its hint once."""
         if not hasattr(self, "snap_xy"):
             left, top, _, _ = window_rect(self.form)
-            scale = window_dpi(self.form) / 96
+            scale = window_scale(self.form)
             spots = [(left + round(27 * scale), top + round(3 * scale))]
             spots += [(x, top + round(dy * scale)) for dy in (3, 8) for x in range(left + 4, left + round(140 * scale), 3)]
             self.hint(self.grid[0] + 20, self.grid[1] + 20)  # a toolbar button writes its hint only as the mouse comes onto it
@@ -1620,7 +1677,7 @@ class PlaylistMouse:
         if abs(rect[3] - rect[1] - menu_px(item_parts(SNAP_MENU))) > SNAP_MENU_SLACK * menu_scale():
             close_boxes()
             raise FLStudioError("The playlist's snap menu isn't as expected; nothing changed.")
-        middle, item = menu_item(rect, SNAP_MENU)
+        middle, item = chosen_item(rect, SNAP_MENU)
         if middle is None:
             close_boxes()
             raise FLStudioError("Couldn't see which snap the playlist has.")
@@ -1629,7 +1686,7 @@ class PlaylistMouse:
     def snap(self, mode):
         """Snap the playlist to mode (midi.Snap_*: 3 none ... 8 step) with its own snap menu (the
         API sets only the main snap, which the playlist follows only when its snap is Main); the
-        user's item is put back on exit (a click on the row that was highlighted). Home + Down per
+        user's item is put back on exit (a click on the row that was chosen). Home + Down per
         item picks (no API picks a menu item; ui.down moves)."""
         _, middle, item = self.snap_menu()
         if item == mode:
@@ -1862,6 +1919,16 @@ class PlaylistMouse:
         raise FLStudioError(f"Couldn't find playlist track {self.track}'s row.")
 
     def find_row(self):
+        for _ in range(2):
+            try:
+                return self.measured_row()
+            except FLStudioError as error:
+                view_log(f"{error} Trying again")
+                time.sleep(0.5)  # FL may still have been scrolling to it
+        return self.measured_row()
+
+    def measured_row(self):
+        """(top, bottom) y of the row the token is in"""
         bottom = self.grid[3]
         is_target = lambda y: track_hint(self.hint(self.names_x, y))[0] == ROW_TOKEN
         y = self.token_y()
@@ -1877,7 +1944,7 @@ class PlaylistMouse:
                 inside, outside = (middle, outside) if is_target(middle) else (inside, middle)
             return inside
         row_top, row_bottom = edge(-16), edge(16)
-        if row_bottom - row_top < 10:
+        if row_bottom - row_top < 10 or not (is_target(row_top) and is_target(row_bottom)):
             raise FLStudioError(f"Couldn't measure playlist track {self.track}'s row ({row_top}-{row_bottom}).")
         return row_top, row_bottom
 
@@ -2346,10 +2413,15 @@ class ArrangementMenu:
 
     def open(self):
         """Open the menu; returns (how many arrangements, the current one, 1-based)"""
-        click(*self.button())
+        x, y = self.button()
+        click(x, y)
         popup = wait_for(lambda: fl_top_window("TQuickPopupMenuWindow"), bool, 1.5)
         if not popup:
             raise FLStudioError("The Current Arrangement menu didn't open.")
+        left, top, right, bottom = window_rect(popup)
+        if left <= x < right and top <= y < bottom:  # then what's under the mouse is lit, not the current one
+            raise FLStudioError("There's no room for the Current Arrangement menu below the playlist's caption: move "
+                                "the playlist up and try again.")
         time.sleep(0.1)  # drawn
         return wait_for(lambda: self.read(popup), bool, 1)  # (again while it's not all drawn)
 
@@ -2511,6 +2583,7 @@ def arrangement(action: str = "", name: str = ""):
 RECORD_FILTER = ("automation", "score", "audio", "clips")
 RECORD_HINT = re.compile(r"Record\s*(?:\((.*)\))?")
 RECORD_MENU = (318, "bhhrrrrrrrb")  # the record button's menu: its width at 100% scaling, its parts (menu_px)
+TOOLBAR = 41  # a toolbar's height at 100% (FL has a scaling option for them)
 record_button_at = None  # where the button was last found
 
 class RecordFilter:
@@ -2548,7 +2621,7 @@ class RecordFilter:
         hover(*self.away)  # elsewhere first: the hint may still show a message
         if record_button_at is not None and self.items_at(*record_button_at) is not None:
             return record_button_at
-        scale = window_dpi(main) / 96
+        scale = drawn_scale(bars[0][3] - bars[0][1], TOOLBAR)
         for left, top, right, bottom in bars:
             y = (top + bottom) // 2
             for x in range(left + 4, right, round(16 * scale)):  # the button is ~29 px wide at 100%
@@ -2577,11 +2650,11 @@ class RecordFilter:
         menu = wait_for(popups, bool, 1.5)
         if len(menu) != 1:
             raise FLStudioError("The record button's menu didn't open.")
+        time.sleep(0.2)  # drawn
         left, top, right, bottom = window_rect(menu[0])
         if not menu_like((right - left, bottom - top), RECORD_MENU):
             raise FLStudioError("The menu that opened isn't the record button's as expected "
                                 f"({right - left}x{bottom - top} px); nothing pressed.")
-        time.sleep(0.2)
         press_keys(VK_HOME)  # Home and Enter: no API (ui.enter didn't pick in FL's menus)
         time.sleep(0.15)
         menu_keys(["down"] * RECORD_FILTER.index(item))
@@ -2802,6 +2875,7 @@ def last_tweaked_item(row):
     opened = wait_for(popups, bool, 1.5)
     if len(opened) != 1:
         raise FLStudioError("FL's Tools menu didn't open.")
+    time.sleep(0.2)  # drawn
     tools = opened[0]
     left, top, right, bottom = window_rect(tools)
     if not menu_like((right - left, bottom - top), TOOLS_MENU):
@@ -2842,7 +2916,7 @@ def rack_filter_back(before, created=None):
             shown = fl_request("rack_group", show=True)["visible"]
             rack = channel_rack_rows()[0]
             left, top, _, _ = window_rect(rack)
-            scale = window_dpi(rack) / 96
+            scale = window_scale(rack)
 
             def hint(x, y):  # a caption button writes its hint only as the mouse comes onto it: cleared first
                 fl_request("ui", hint="")
@@ -2866,6 +2940,7 @@ def rack_filter_back(before, created=None):
                 opened = wait_for(popups, bool, 1.5)
                 if len(opened) != 1:
                     raise FLStudioError("its filter menu didn't open")
+                time.sleep(0.2)  # drawn
                 menu = window_rect(opened[0])
                 height = menu[3] - menu[1]
                 if below_menu(row):
@@ -3017,7 +3092,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                 c[1] = found[c[1]]
         target = insert_playlist_track(after, start, notes) if after else to
         with PlaylistMouse(target, start, warnings=notes) as view:
-            scale = window_dpi(view.form) / 96
+            scale = window_scale(view.form)
             top, bottom = view.row()
             head_y = top + round(3 * scale)
             # FL's undo history holds 100 entries; past that the marker (and the undo) is lost.
@@ -3092,6 +3167,8 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                     time.sleep(0.15)
             else:
                 raise FLStudioError(f"Couldn't bring the new clip to track {view.track}.")
+            top, bottom = view.row_again()  # (FL may have scrolled along with it)
+            head_y = top + round(3 * scale)
 
             # The body under the clip's header: value 1 at its top, 0 at its bottom
             inside, outside = head_y, min(top + round(40 * scale), bottom - 2)
@@ -3165,11 +3242,12 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
 
             # Add the points between the ends, while the line is still flat. A segment's tension
             # handle sits on the line halfway along it, where an evenly spaced point would go, so
-            # click off the line: the point still lands on it
+            # click off the line, clear of the handle (tall in a low track): the point still lands on it
             n = 2
             for k, (ticks, *_) in enumerate(clip[1:-1], start=2):
                 y = y_of(level)
-                off = y_of(level - 0.35 if level > 0.5 else level + 0.35)
+                offs = [y_of(level - share if level > 0.5 else level + share) for share in (0.35, 0.5)]
+                off = next((o for o in offs if not view.stable_hint(point_x(ticks), o).endswith(" tension")), offs[-1])
                 x = view.aim(ticks, point_x(ticks), off)  # mid-tick: FL adds it at the tick under the mouse
                 for again in (False, True):
                     view.clear(x, off)
@@ -3812,7 +3890,7 @@ def slot_list(index, warnings):
         if len(inner) != 1:
             raise FLStudioError("Couldn't find the mixer's effect slots (its layout differs).")
         left, top, right, bottom = inner[0]
-        clear, scale = exits.enter_context(uncovered(form, warnings)), window_dpi(form) / 96
+        clear, scale = exits.enter_context(uncovered(form, warnings)), window_scale(form)
 
         def spot(slot, arrow=False):
             x, y = left + FX_ARROW_X * scale, top + (bottom - top) * (slot + 0.5) / MIXER_SLOTS
@@ -3934,6 +4012,7 @@ SEND_ROW_SEARCH = (0, 4, -4, 8, -8, 12, -12, 16, -16)  # px tried around that
 ROUTE_MENU = ("route", "route only", None, "sidechain", "sidechain only")  # None: a separator
 ROUTE_MENU_WIDTH, ROUTE_MENU_SLACK = 167.2, 8
 SIDECHAIN_HINT = "Sidechain input number"
+LIMITER_TABS = 20  # the height of its LIMIT/COMP tabs at 100%
 SIDECHAIN_SPOT = (258, 19)  # the selector's middle, left of and above its window's bottom right corner
 SIDECHAIN_AREA = (360, 40)  # searched (from that corner) when it isn't at the spot
 INPUT_MENU_EDGE = 3.2  # its menu's border above the first row and below the last (52 px for 2 rows at 125%)
@@ -3962,14 +4041,17 @@ def send_switch(form, clear, view, dst):
     """(x, y) of the send switch from view["src"] on mixer track dst's strip (view: mixer_view's
     reply). Strips are found by their switches' hints; a name shared by other tracks is told
     apart by the strips beside it."""
-    scale = window_dpi(form) / 96
+    scale = window_scale(form)
     shown = [(cls, rect) for _, cls, _, rect, visible in child_windows(form) if visible]
     panels = [rect for cls, rect in shown if cls == "TVectorPanel"]
-    left, top, right, bottom = max(panels, key=lambda r: r[2] - r[0]) if panels else (0, 0, 0, 0)  # the inserts'
-    bars = [rect for cls, rect in shown if cls == "TQuickScrollBoxScroller"
-            and rect[0] < right and rect[2] > left and top < rect[1] <= bottom]
+    within = lambda a, b: a != b and a[0] >= b[0] and a[1] >= b[1] and a[2] <= b[2] and a[3] <= b[3]
+    panels = [a for a in panels if not any(within(a, b) or within(b, a) for b in panels)]  # not the effects' (nested)
     if not panels:
         raise FLStudioError("Couldn't find the mixer's insert strips (its layout differs).")
+    bars_of = lambda panel: [rect for cls, rect in shown if cls == "TQuickScrollBoxScroller"
+                             and rect[0] < panel[2] and rect[2] > panel[0] and panel[1] < rect[1] <= panel[3]]
+    inserts = max(panels, key=lambda panel: (bool(bars_of(panel)), panel[2] - panel[0]))
+    (left, top, right, bottom), bars = inserts, bars_of(inserts)
     pitch, marker, seen = MIXER_STRIP * scale, f" send from {view['src']} to ", []
 
     def target(x, y):
@@ -4165,12 +4247,13 @@ def close_limiter(d, slot, caption, warnings):
         warnings.append(f"Couldn't close the Limiter's window again: {error}")
 
 def sidechain_selector(form, clear):
-    """(x, y) of the Limiter's SIDECHAIN selector (by its hint), its COMP tab shown first"""
-    scale = menu_scale()
+    """(x, y, scale) of the Limiter's SIDECHAIN selector (by its hint), its COMP tab shown first; scale: what FL draws
+    the Limiter at, told by its tabs (the menus' can differ)"""
     tabs = [rect for _, cls, _, rect, visible in child_windows(form) if cls == "TQuickTabSelector" and visible]
     if len(tabs) != 1:
         raise FLStudioError("Couldn't find the Limiter's LIMIT/COMP tabs.")
     left, top, right, bottom = tabs[0]
+    scale = drawn_scale(bottom - top, LIMITER_TABS)
     x, y = left + (right - left) * 3 // 4, (top + bottom) // 2  # COMP: the right half
     clear(x, y)
     click(x, y)
@@ -4184,14 +4267,13 @@ def sidechain_selector(form, clear):
         x, y = right - dx * scale, bottom - dy * scale
         hint = hint_at(x, y, clear)
         if hint.startswith(SIDECHAIN_HINT):
-            return x, y
+            return x, y, scale
         seen.append(hint)
     raise FLStudioError(f"Couldn't find the Limiter's SIDECHAIN selector (hints: {list(dict.fromkeys(seen))[:8]}).")
 
-def pick_input(form, clear, x, y, row_for, done):
-    """Right-click the SIDECHAIN selector at (x, y) and click its menu's row row_for(inputs listed)
-    (0 = (none)); returns whether the selector's look changed. done: sidechain's undo bookkeeping."""
-    scale = menu_scale()
+def pick_input(clear, x, y, scale, row_for, done):
+    """Right-click the SIDECHAIN selector (sidechain_selector's reply) and click its menu's row row_for(inputs
+    listed) (0 = (none)); returns whether the selector's look changed. done: sidechain's undo bookkeeping."""
     half_x, half_y = SELECTOR_HALF[0] * scale, SELECTOR_HALF[1] * scale
 
     def look():
@@ -4207,14 +4289,15 @@ def pick_input(form, clear, x, y, row_for, done):
             raise FLStudioError("The Limiter's SIDECHAIN menu didn't open.")
         time.sleep(0.1)  # drawn
         left, top, right, bottom = window_rect(menus[0])
-        inside, row = bottom - top - 2 * INPUT_MENU_EDGE * scale, menu_px("r")
+        edge, row = INPUT_MENU_EDGE * menu_scale(), menu_px("r")
+        inside = bottom - top - 2 * edge
         rows = round(inside / row)
         if rows < 1 or abs(inside - rows * row) > rows + 1:
             raise FLStudioError(f"Couldn't read the Limiter's SIDECHAIN menu ({right - left}x{bottom - top} px: "
                                 "its rows differ).")
         pick = row_for(rows - 1)
         done["sure"] = False  # (FL's undo steps for the input aren't known)
-        click((left + right) // 2, top + INPUT_MENU_EDGE * scale + (pick + 0.5) * row)
+        click((left + right) // 2, top + edge + (pick + 0.5) * row)
         if not menus_closed():
             raise FLStudioError("The Limiter's SIDECHAIN menu didn't close.")
     except BaseException:
@@ -4364,10 +4447,10 @@ def sidechain(src: str, dst: str, slot: int | None = None, thr: str | None = Non
             names.update(dict(into))
             sources = [t for t, _ in into]
             form = limiter_window(d, slot, caption, windows_at_start, exits, warnings)
-            with uncovered(form, warnings) as clear:
-                x, y = sidechain_selector(form, clear)
+            with in_view(form), uncovered(form, warnings) as clear:
+                selector = sidechain_selector(form, clear)
                 row_for = lambda listed: input_row(listed, s, sources, names, input, new_route)
-                changed = pick_input(form, clear, x, y, row_for, done)
+                changed = pick_input(clear, *selector, row_for, done)
             if not changed:
                 if new_route:  # the input couldn't have been src before
                     raise FLStudioError("The Limiter's SIDECHAIN input didn't change.")
@@ -4407,7 +4490,8 @@ def sidechain(src: str, dst: str, slot: int | None = None, thr: str | None = Non
 # back. Undo leaves the mixer track named after the channel.
 INSTRUMENT_ACTIONS = {"": "assign", "a": "assign", "assign": "assign", "s": "separate", "sep": "separate",
                       "separate": "separate", "u": "separate", "unassign": "separate"}
-CHANNEL_BUTTON_X = 210  # the middle of the channel buttons, right of the rows' left edge (100%)
+CHANNEL_BUTTON_X = 120  # in the channel buttons, right of the rows' left edge (100%): near their left end, as
+# their width is the user's (the rack's splitter)
 VK_I, VK_T, VK_U = 0x49, 0x54, 0x55
 
 def linked(link):
@@ -4636,7 +4720,7 @@ def instrument_track(channel: str | list[str], action: str = "", track: str | li
                 previous = selected if previous is None else previous
                 time.sleep(0.2)
                 rack, rows = channel_rack_rows()
-                scale = window_dpi(rack) / 96
+                scale = window_scale(rack)
                 with uncovered(rack, warnings) as clear:
                     def hint(x, y):
                         clear(x, y)
@@ -4662,6 +4746,7 @@ def instrument_track(channel: str | list[str], action: str = "", track: str | li
                     menu_keys(["right", "up"])
                     # The lit row must be the left column's last (Delete... sits above it)
                     left, top, _, bottom = window_rect(menu[0])
+                    scale = menu_scale()
                     spots = (bottom - 12 * scale, top + 34 * scale)
                     if close_color(*wait_for(lambda: screen_colors(left + 8 * scale, spots),
                                              lambda colors: not close_color(*colors), 1)):  # FL may draw it late

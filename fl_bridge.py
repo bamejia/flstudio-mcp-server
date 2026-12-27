@@ -356,7 +356,7 @@ SW_RESTORE = 9
 SW_SHOWMINNOACTIVE = 7  # minimize without taking focus
 GW_HWNDPREV = 3  # the window just above, in the stacking order
 GW_OWNER = 4
-SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0010
+SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0004, 0x0010
 GWL_EXSTYLE = -20
 WS_EX_TOPMOST = 0x0008
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -385,6 +385,7 @@ user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
 user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
                                 ctypes.c_int, ctypes.c_int, wintypes.UINT]
+user32.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
 user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.GetWindowLongW.restype = ctypes.c_long
 user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
@@ -778,6 +779,38 @@ def form_under(x, y, main, target):
     target_line = set(window_line(target, main))
     return next((h for h in line if h not in target_line and parent_window(h) in target_line), main)
 
+def in_sight(form, x, y):
+    """Whether (x, y) is on a screen and, for a form in FL's main window, inside that"""
+    left, top, right, bottom = window_rect(user32.GetAncestor(form, GA_ROOT))
+    return left <= x < right and top <= y < bottom and bool(user32.MonitorFromPoint(wintypes.POINT(int(x), int(y)), 0))
+
+def view_shift(rect, area):
+    """(dx, dy) that brings a rect into an area: 0 where it is inside; its top left first if it's too big"""
+    return tuple(max(area[i] - rect[i], min(0, area[i + 2] - rect[i + 2])) for i in (0, 1))
+
+@contextlib.contextmanager
+def in_view(form):
+    """An FL window moved into view while the block runs, as far as it reaches off its screen or out of the windows
+    it is in; then put back"""
+    rect = window_rect(form)
+    screen = monitor_rect((rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2)
+    lefts, tops, rights, bottoms = zip(screen, *map(window_rect, window_line(form, None)[1:]))
+    shift = view_shift(rect, (max(lefts), max(tops), min(rights), min(bottoms)))
+
+    def place(left, top):
+        corner = wintypes.POINT(left, top)
+        if parent_window(form):  # (a window of its own is placed in screen coordinates)
+            user32.ScreenToClient(parent_window(form), ctypes.byref(corner))
+        user32.SetWindowPos(form, None, corner.x, corner.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+    try:
+        if any(shift):
+            place(rect[0] + shift[0], rect[1] + shift[1])
+            time.sleep(0.2)  # drawn
+        yield
+    finally:
+        if any(shift):
+            place(*rect[:2])
+
 def holds_plugin(form):
     return class_name(form) == "TPluginForm" or any(cls == "TPluginForm" for _, cls, *_ in child_windows(form))
 
@@ -815,6 +848,9 @@ def uncovered(target_form, warnings=None):
             form = form_under(int(x), int(y), main, target_form)
             if form == target_form:
                 return
+            if form is None and not in_sight(target_form, x, y):
+                raise FLStudioError(f"FL Studio's {window_title(target_form)!r} reaches out of sight there "
+                                    f"({x:.0f}, {y:.0f}): make it smaller or move it, then try again.")
             if form is None:
                 raise FLStudioError(f"Another app's window covers FL Studio at ({x:.0f}, {y:.0f}).")
             if form == main:
