@@ -7,7 +7,9 @@ tool re-imports them from disk and tells the client the tool list changed, so co
 take effect without restarting the Claude app. Only changes to this file need a full restart.
 """
 import importlib
+import os
 import py_compile
+import traceback
 
 import anyio
 import anyio.to_thread
@@ -76,4 +78,11 @@ async def main():
         )
 
 if __name__ == "__main__":
-    anyio.run(main)
+    # os._exit skips Python's cleanup, which closes the MIDI ports: closing one while a message comes in
+    # hangs for good (the message's callback waits for Python, and Python for the port)
+    try:
+        anyio.run(main)
+    except BaseException:
+        traceback.print_exc()
+        os._exit(1)
+    os._exit(0)

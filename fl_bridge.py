@@ -41,6 +41,7 @@ INPUT_PORT_NAME = 'loopMIDI Port'
 SYSEX_ID = 0x7D
 SYSEX_LOG = 0x01      # FL -> server: a print() line
 SYSEX_REPLY = 0x02    # FL -> server: {"id", "ok", "result" | "error"}
+SYSEX_HELLO = 0x03    # server -> itself: its process id (wait_until_heard)
 SYSEX_REQUEST = 0x10  # server -> FL: {"id", "cmd", "args"}
 SYSEX_CHUNK_SIZE = 200
 
@@ -129,16 +130,32 @@ def drop_ports():
         kernel32.CloseHandle(_loopmidi)
     output_port = input_port = _loopmidi = None
 
+_heard_hello = threading.Event()
+
+def wait_until_heard():
+    """Newly opened ports lose what's sent in their first milliseconds (3 in 4 times), so send
+    ourselves something until it comes back, 1 s at most"""
+    _heard_hello.clear()
+    hello = Message('sysex', data=[SYSEX_ID, SYSEX_HELLO, 0, 0, 0, 0, 1, *str(os.getpid()).encode()])
+    for _ in range(100):
+        output_port.send(hello)
+        if _heard_hello.wait(0.01):
+            return
+
 def connect():
     """Open the ports that aren't open, or whose loopMIDI has ended"""
     global output_port, input_port, _loopmidi
     if loopmidi_ended():
         drop_ports()
+    if output_port and input_port:
+        return
     if output_port is None:
         output_port = open_output_port()
         _loopmidi = kernel32.OpenProcess(SYNCHRONIZE, False, loopmidi_pid() or 0)
     if input_port is None:
         input_port = open_input_port()
+    if input_port:
+        wait_until_heard()
 
 def send(msg):
     """Send a MIDI message, reopening the ports once if they were dropped"""
@@ -173,11 +190,14 @@ def handle_sysex(data):
     if len(chunks) < count:
         return
     del _partial_sysex[key]
-    if msg_type != SYSEX_REQUEST:  # FL's message, not a request's echo
+    if msg_type in (SYSEX_LOG, SYSEX_REPLY):  # FL's message, not an echo of ours
         _quiet_at = time.perf_counter() + ECHO_WAIT * count
     payload = json.loads(b''.join(chunks[i] for i in range(count)).decode('ascii'))
     if msg_type == SYSEX_LOG:
         fl_log.append((time.time(), str(payload)))
+    elif msg_type == SYSEX_HELLO:
+        if payload == os.getpid():
+            _heard_hello.set()
     elif msg_type == SYSEX_REPLY:
         replies = _pending_replies.get(payload.get("id"))
         if replies is not None:
