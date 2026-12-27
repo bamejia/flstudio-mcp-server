@@ -823,7 +823,7 @@ def plugin_args(channel, track, slot):
 def get_plugin_params(channel: str = "", track: str = "", slot: int | None = None, name_filter: str = "",
                       limit: int = 200):
     """
-    Settings of a channel's plugin, or of the effect in a mixer track's slot (0-9):
+    Settings of a channel's plugin, or of the effect in a mixer track's slot (from 0):
     {param: display text, else 0-1 value}; "_more": true if cut at limit. Defaults aren't available.
     channel: as get_channel. track: as get_mixer_track. name_filter: only names containing this.
     """
@@ -1163,7 +1163,7 @@ def resolve_values(values, param, args):
 
 def set_plugin_param(param: str, value: float | str, channel: str = "", track: str = "", slot: int | None = None):
     """
-    Set a parameter of a channel's plugin, or of the effect in a mixer track's slot (0-9).
+    Set a parameter of a channel's plugin, or of the effect in a mixer track's slot (from 0).
     param: name or its start (as get_plugin_params), or index. value: 0-1, or the text FL
     shows, e.g. "-6 dB", "1.2 kHz", "50%", "Low pass" (found by trying values; a few seconds for
     plugins that show texts late, like Vital; refused if no value shows it).
@@ -1190,7 +1190,7 @@ def current_preset(args):
 
 def change_preset(steps: int = 1, name: str = "", channel: str = "", track: str = "", slot: int | None = None):
     """
-    Change the preset of a channel's plugin or of the effect in a mixer track's slot (0-9):
+    Change the preset of a channel's plugin or of the effect in a mixer track's slot (from 0):
     steps forward (negative: back), or to the one called name (or its start; only plugins
     that name their presets). channel: as get_channel. track: as get_mixer_track.
     Returns the preset's name ("" if FL has none). FL renames a VST's channel after its preset.
@@ -3424,7 +3424,6 @@ def wait_for(read, done, timeout, every=0.2):
 # "Plugin database" is the user's folder only (its Installed folder has every plugin FL's
 # plugin scan found); FL's own folder has every native's .fst.
 PLUGIN_KINDS = {"Generators": "instrument", "Effects": "effect"}
-MIXER_SLOTS = 10
 
 def plugin_database_dirs():
     """(the user's plugin database, FL's own)"""
@@ -3787,7 +3786,7 @@ def focus_effect(index, slot, consequence="nothing was replaced"):
 def add_effect(plugin: str, track: str, slot: int | None = None):
     """
     Add an effect from FL's plugin database to a mixer track's next free slot, or replace the
-    effect in slot (0-9). plugin: name or its start, e.g. "fruity filter". track: as
+    effect in slot (from 0). plugin: name or its start, e.g. "fruity filter". track: as
     get_mixer_track. Returns the slot. FL's browser is walked to the plugin in the background
     (folders passed are closed); FL then comes to the front for about a second to load it
     (longer if it must reread its browser for a new plugin), first closing every open mixer
@@ -3804,7 +3803,7 @@ def add_effect(plugin: str, track: str, slot: int | None = None):
     index, used = data["index"], {e["slot"]: e["plugin"] for e in data["effects"]}
     if slot is not None and slot not in used:
         raise ValueError(f"Mixer track {index} has no effect in slot {slot}; leave slot out to add one.")
-    if slot is None and len(used) >= MIXER_SLOTS:
+    if slot is None and len(used) >= data["slots"]:
         raise ValueError(f"Mixer track {index} has no free effect slot.")
     name, path = parts[-1][:-4], ("Plugin database",) + parts
     warnings, problems = [], []
@@ -3865,13 +3864,13 @@ FX_BOXES = ("TMsgForm", "TNameEditForm")
 
 def slot_effects(index):
     """What each effect slot of a mixer track holds: (plugin, its name, whether it's on), or None"""
-    effects = fl_request("get_mixer_track", track=index)["effects"]
-    held = {e["slot"]: (e["plugin"], e.get("name"), e["on"]) for e in effects}
-    return [held.get(slot) for slot in range(MIXER_SLOTS)]
+    data = fl_request("get_mixer_track", track=index)
+    held = {e["slot"]: (e["plugin"], e.get("name"), e["on"]) for e in data["effects"]}
+    return [held.get(slot) for slot in range(data["slots"])]
 
 @contextlib.contextmanager
-def slot_list(index, warnings):
-    """FL in front, showing mixer track index's effect slots; yields spot(slot, arrow=False): (x, y) on
+def slot_list(index, count, warnings):
+    """FL in front, showing mixer track index's effect slots (count of them); yields spot(slot, arrow=False): (x, y) on
     the slot, or on its menu's arrow. The mixer is put back afterwards."""
     previous = fl_request("select")["mixer_track"]
     with Exits() as exits:
@@ -3893,7 +3892,8 @@ def slot_list(index, warnings):
         clear, scale = exits.enter_context(uncovered(form, warnings)), window_scale(form)
 
         def spot(slot, arrow=False):
-            x, y = left + FX_ARROW_X * scale, top + (bottom - top) * (slot + 0.5) / MIXER_SLOTS
+            # The slots fill the list (known for 10; if FL 2026 shows another count otherwise, its hint tells)
+            x, y = left + FX_ARROW_X * scale, top + (bottom - top) * (slot + 0.5) / count
             # Checked at the arrow: over a plugin's name the hint can be its latency
             named = lambda hint: re.search(rf"\bslot {slot + 1}\b", hint)
             hint = wait_for(lambda: hint_at(x, y, clear), named, 1, every=0.05)  # (late in a mixer just shown)
@@ -3906,7 +3906,7 @@ def effect_in(track, slot):
     """(mixer track number, its slot_effects) after checking that slot holds an effect"""
     index = fl_request("get_mixer_track", track=track)["index"]
     effects = slot_effects(index)
-    if not 0 <= slot < MIXER_SLOTS or effects[slot] is None:
+    if not 0 <= slot < len(effects) or effects[slot] is None:
         raise ValueError(f"Mixer track {index} has no effect in slot {slot}; it has {effect_names(index) or 'none'}.")
     return index, effects
 
@@ -3927,17 +3927,17 @@ def undone_on_error(changed):
 
 def move_effect(track: str, slot: int, to: int):
     """
-    Move an effect of a mixer track to another slot (0-9), with the mouse; those between move over by
+    Move an effect of a mixer track to another slot (from 0), with the mouse; those between move over by
     one, as in FL. track: as get_mixer_track. Returns the track's {slot: plugin}. One undo step per
     slot moved. The mixer comes to the front for about a second.
     """
     require("mouse", "focus")
     index, effects = effect_in(track, slot)
-    if not 0 <= to < MIXER_SLOTS or to == slot:
-        raise ValueError(f"to: another slot, 0-{MIXER_SLOTS - 1}.")
+    if not 0 <= to < len(effects) or to == slot:
+        raise ValueError(f"to: another slot, 0-{len(effects) - 1}.")
     warnings, step, stages = [], 1 if to > slot else -1, [list(effects)]  # stages: the slots after each move
     moves = lambda: next((n for n, stage in enumerate(stages) if stage == slot_effects(index)), 0)
-    with undone_on_error(moves), slot_list(index, warnings) as spot:
+    with undone_on_error(moves), slot_list(index, len(effects), warnings) as spot:
         for at in range(slot, to, step):
             effects[at], effects[at + step] = effects[at + step], effects[at]
             stages.append(list(effects))
@@ -3964,7 +3964,7 @@ def delete_row(rect):
 
 def remove_effect(track: str, slot: int):
     """
-    Delete the effect in a mixer track's slot (0-9), with the mouse (undo brings it back with its
+    Delete the effect in a mixer track's slot (from 0), with the mouse (undo brings it back with its
     settings). track: as get_mixer_track. Returns the deleted plugin's name. The mixer comes to the
     front for about 2 s.
     """
@@ -3972,7 +3972,7 @@ def remove_effect(track: str, slot: int):
     index, effects = effect_in(track, slot)
     warnings, before = [], list(effects)
     removed, effects[slot] = effects[slot], None
-    with undone_on_error(lambda: slot_effects(index) != before), slot_list(index, warnings) as spot:
+    with undone_on_error(lambda: slot_effects(index) != before), slot_list(index, len(effects), warnings) as spot:
         try:
             click(*spot(slot, arrow=True))
             menus = wait_for(popups, bool, 1.5, every=0.05)
@@ -4383,7 +4383,7 @@ def sidechain(src: str, dst: str, slot: int | None = None, thr: str | None = Non
     Duck mixer track dst from src (e.g. pads from the kick): FL's "Sidechain to this track" route
     from src to dst (src's other routes stay; skipped if src already sends to dst), then dst's
     Fruity Limiter takes src as its sidechain input, with its compressor set.
-    src, dst: as get_mixer_track (inserts; not Master). slot: the Limiter's slot (0-9); default dst's
+    src, dst: as get_mixer_track (inserts; not Master). slot: the Limiter's slot (from 0); default dst's
     first Fruity Limiter, else one is added (add_effect) with thr -24dB, ratio 4:1, att 1ms, rel
     150ms unless given. thr, ratio, att, rel, knee: comp threshold, ratio, attack, release, knee as
     FL shows them ("-24dB", "4:1", "1ms", "150ms", "50%") or 0-1; an existing Limiter keeps what

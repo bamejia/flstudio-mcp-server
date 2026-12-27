@@ -267,7 +267,9 @@ def req_restore_selection(pattern, channel):
         channels.selectOneChannel(channel, True)
     return True
 
-MIXER_SLOTS = 10  # effect slots per mixer track
+def slot_count(t):
+    """How many effect slots a mixer track has: 10 before FL 2026, whose tracks can differ (API v46)"""
+    return mixer.getSlotCount(t) if hasattr(mixer, "getSlotCount") else 10
 
 def last_mixer_track():
     """Index of the last insert track. TN_LastIns says 500 in a project with 18 inserts;
@@ -344,7 +346,7 @@ def req_free_mixer_track():
     used = {channels.getTargetFxTrack(c, True) for c in range(channels.channelCount(True))}
     for t in range(1, last + 1):
         if (t not in used and mixer.getTrackName(t) == f"Insert {t}"
-                and not any(plugins.isValid(t, s) for s in range(MIXER_SLOTS))
+                and not any(plugins.isValid(t, s) for s in range(slot_count(t)))
                 and not any(mixer.getRouteSendActive(s, t) for s in range(1, last + 1) if s != t)):
             return t
     return None
@@ -373,7 +375,7 @@ def req_effect_windows(captions):
     shown = {CAPTION_TAG.sub("", caption): caption for caption in captions}
     found = []
     for t in range(last_mixer_track() + 1):
-        for s in range(MIXER_SLOTS):
+        for s in range(slot_count(t)):
             if plugins.isValid(t, s):
                 caption = effect_caption(t, plugins.getPluginName(t, s, True))
                 if caption in shown:
@@ -463,7 +465,7 @@ def req_browser(move=0, tab=None, collapse=False):
 def req_get_mixer_track(track):
     t = find_mixer_track(track)
     effects = []
-    for s in range(MIXER_SLOTS):
+    for s in range(slot_count(t)):
         if plugins.isValid(t, s):
             effect = {"slot": s, "plugin": plugins.getPluginName(t, s), "on": bool(slot_switch(t, s))}
             if plugins.getPluginName(t, s, True) != effect["plugin"]:
@@ -480,6 +482,7 @@ def req_get_mixer_track(track):
         "solo": bool(mixer.isTrackSolo(t)),
         "armed": bool(mixer.isTrackArmed(t)),
         "effects_enabled": bool(mixer.isTrackSlotsEnabled(t)),
+        "slots": slot_count(t),
         "effects": effects,
         "sends_to": [{"track": d, "name": mixer.getTrackName(d), "level": finite(mixer.getRouteToLevel(t, d), 3)}
                      for d in range(last_mixer_track() + 1) if d != t and mixer.getRouteSendActive(t, d)],
@@ -531,7 +534,7 @@ def req_set_channel(channel, name=None, color=None, volume=None, db=None, pan=No
 
 def effect_slot(t, slot):
     slot = int(slot)
-    if not (0 <= slot < MIXER_SLOTS and plugins.isValid(t, slot)):
+    if not (0 <= slot < slot_count(t) and plugins.isValid(t, slot)):
         raise ValueError(f"Mixer track {t} has no effect in slot {slot}")
     return slot
 
@@ -671,7 +674,12 @@ def req_set_pattern(pattern=None, clone=False, name=None, color=None):
             raise ValueError(f"Patterns {found} are all named {pattern!r}: use a number")
         p = found[0]
         if clone:
+            if patterns.patternNumber() != p:
+                patterns.jumpToPattern(p)  # so another active pattern afterwards is the clone
             patterns.clonePattern(p)
+            if patterns.patternNumber() == p:
+                raise RuntimeError(f"FL didn't switch to a clone of pattern {p}, so no name or color was set. "
+                                   "The pattern list shows whether it made one.")
             p = patterns.patternNumber()
     if name is not None:
         patterns.setPatternName(p, name)
