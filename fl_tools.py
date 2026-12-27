@@ -150,7 +150,8 @@ def get_fl_log(lines: int = 50, contains: str = "", clear: bool = False):
     lines: how many of the latest; contains: only lines with this text (case-insensitive);
     clear: empty the log after reading.
     """
-    ensure_listener()
+    with contextlib.suppress(FLStudioError):  # what came in before can still be read
+        ensure_listener()
     entries = [e for e in fl_log if contains.lower() in e[1].lower()][-lines:]
     if clear:
         fl_log.clear()

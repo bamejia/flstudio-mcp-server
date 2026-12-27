@@ -10,6 +10,7 @@ import itertools
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -40,6 +41,7 @@ INPUT_PORT_NAME = 'loopMIDI Port'
 SYSEX_ID = 0x7D
 SYSEX_LOG = 0x01      # FL -> server: a print() line
 SYSEX_REPLY = 0x02    # FL -> server: {"id", "ok", "result" | "error"}
+SYSEX_HELLO = 0x03    # server -> itself: its process id (wait_until_heard)
 SYSEX_REQUEST = 0x10  # server -> FL: {"id", "cmd", "args"}
 SYSEX_CHUNK_SIZE = 200
 
@@ -61,27 +63,32 @@ if "tempo_replies" not in globals():
     _request_ids = itertools.count(1)
     output_port = None
     input_port = None
+if "_loopmidi" not in globals():
+    _loopmidi = None  # handle of the loopMIDI process our ports belong to
+    _old_ports = []   # ports we've let go of
 
 # loopMIDI is started automatically when its port is missing and it isn't running
 # (it restores its saved ports on launch). Override the path with LOOPMIDI_EXE.
 LOOPMIDI_EXE = os.environ.get("LOOPMIDI_EXE", r"C:\Program Files (x86)\Tobias Erichsen\loopMIDI\loopMIDI.exe")
 LOOPMIDI_WAIT = 10  # seconds to wait for the port after starting loopMIDI
 
-def loopmidi_running():
-    out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq loopMIDI.exe", "/NH"],
+def loopmidi_pid():
+    """loopMIDI's process id, None when it isn't running"""
+    out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq loopMIDI.exe", "/NH", "/FO", "CSV"], stdin=subprocess.DEVNULL,
                          capture_output=True, text=True, creationflags=subprocess.CREATE_NO_WINDOW).stdout
-    return "loopmidi.exe" in out.lower()
+    found = re.search(r'"loopMIDI\.exe","(\d+)"', out, re.IGNORECASE)
+    return int(found[1]) if found else None
 
 def start_loopmidi():
-    """Start loopMIDI minimized without taking focus, detached so it outlives the server.
+    """Start loopMIDI, minimized without taking focus, unless it's running (another server may have just
+    started it). `start` leaves it without a parent process, so an app that ends this server with
+    everything it started leaves the port to the others.
     Returns True once the port exists (waits up to LOOPMIDI_WAIT s)."""
-    if loopmidi_running() or not Path(LOOPMIDI_EXE).exists():
-        return False
-    si = subprocess.STARTUPINFO()
-    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    si.wShowWindow = 7  # SW_SHOWMINNOACTIVE
-    subprocess.Popen([LOOPMIDI_EXE], startupinfo=si, close_fds=True,
-                     creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+    if not loopmidi_pid():
+        if not Path(LOOPMIDI_EXE).exists():
+            return False
+        subprocess.Popen(f'cmd /c start "" /min "{LOOPMIDI_EXE}"', stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
     end = time.time() + LOOPMIDI_WAIT
     while time.time() < end:
         if any(n.startswith(OUTPUT_PORT_NAME) for n in mido.get_output_names()):
@@ -94,8 +101,8 @@ def open_output_port():
     if not names and start_loopmidi():
         names = [n for n in mido.get_output_names() if n.startswith(OUTPUT_PORT_NAME)]
     if not names:
-        hint = "" if loopmidi_running() else f" loopMIDI isn't running and couldn't be started ({LOOPMIDI_EXE})."
-        raise IOError(f"No MIDI output named '{OUTPUT_PORT_NAME}'.{hint} Available outputs: {mido.get_output_names()}")
+        hint = "" if loopmidi_pid() else f" loopMIDI isn't running and couldn't be started ({LOOPMIDI_EXE})."
+        raise FLStudioError(f"No MIDI output named '{OUTPUT_PORT_NAME}'.{hint} Available outputs: {mido.get_output_names()}")
     return mido.open_output(names[0])
 
 # FL Studio hears its own replies too (one loopMIDI port both ways), and a message sent while it
@@ -110,20 +117,55 @@ def wait_for_echo():
     if wait > 0:
         time.sleep(wait)
 
-def send(msg):
-    """Send a MIDI message, reopening the port once if loopMIDI dropped it"""
-    global output_port
-    wait_for_echo()
+def loopmidi_ended():
+    """Whether the loopMIDI our ports came from is gone"""
+    return bool(_loopmidi) and kernel32.WaitForSingleObject(_loopmidi, 0) == WAIT_OBJECT_0
+
+def drop_ports():
+    """Let go of both ports, so connect opens new ones. They're kept, neither used nor closed (Python closes
+    what nothing refers to): after their loopMIDI has ended, or while FL sends, that can hang this server for good."""
+    global output_port, input_port, _loopmidi
+    _old_ports.extend((output_port, input_port))
+    if _loopmidi:
+        kernel32.CloseHandle(_loopmidi)
+    output_port = input_port = _loopmidi = None
+
+_heard_hello = threading.Event()
+
+def wait_until_heard():
+    """Newly opened ports lose what's sent in their first milliseconds (3 in 4 times), so send
+    ourselves something until it comes back, 1 s at most"""
+    _heard_hello.clear()
+    hello = Message('sysex', data=[SYSEX_ID, SYSEX_HELLO, 0, 0, 0, 0, 1, *str(os.getpid()).encode()])
+    for _ in range(100):
+        output_port.send(hello)
+        if _heard_hello.wait(0.01):
+            return
+
+def connect():
+    """Open the ports that aren't open, or whose loopMIDI has ended"""
+    global output_port, input_port, _loopmidi
+    if loopmidi_ended():
+        drop_ports()
+    if output_port and input_port:
+        return
     if output_port is None:
         output_port = open_output_port()
+        _loopmidi = kernel32.OpenProcess(SYNCHRONIZE, False, loopmidi_pid() or 0)
+    if input_port is None:
+        input_port = open_input_port()
+    if input_port:
+        wait_until_heard()
+
+def send(msg):
+    """Send a MIDI message, reopening the ports once if they were dropped"""
+    wait_for_echo()
+    connect()
     try:
         output_port.send(msg)
     except Exception:
-        try:
-            output_port.close()
-        except Exception:
-            pass
-        output_port = open_output_port()
+        drop_ports()
+        connect()
         output_port.send(msg)
 
 def on_fl_message(msg):
@@ -148,11 +190,14 @@ def handle_sysex(data):
     if len(chunks) < count:
         return
     del _partial_sysex[key]
-    if msg_type != SYSEX_REQUEST:  # FL's message, not a request's echo
+    if msg_type in (SYSEX_LOG, SYSEX_REPLY):  # FL's message, not an echo of ours
         _quiet_at = time.perf_counter() + ECHO_WAIT * count
     payload = json.loads(b''.join(chunks[i] for i in range(count)).decode('ascii'))
     if msg_type == SYSEX_LOG:
         fl_log.append((time.time(), str(payload)))
+    elif msg_type == SYSEX_HELLO:
+        if payload == os.getpid():
+            _heard_hello.set()
     elif msg_type == SYSEX_REPLY:
         replies = _pending_replies.get(payload.get("id"))
         if replies is not None:
@@ -162,13 +207,15 @@ def open_input_port():
     names = [n for n in mido.get_input_names() if n.startswith(INPUT_PORT_NAME)]
     if not names:
         return None
-    # Look the handler up on every message so a reloaded on_fl_message takes over
-    return mido.open_input(names[0], callback=lambda msg: sys.modules[__name__].on_fl_message(msg))
+    dropped = len(_old_ports)
+    def heard(msg):
+        if len(_old_ports) == dropped:  # else we've let go of this port, and the new one hears it too
+            # Look the handler up on every message so a reloaded on_fl_message takes over
+            sys.modules[__name__].on_fl_message(msg)
+    return mido.open_input(names[0], callback=heard)
 
 def ensure_listener():
-    global input_port
-    if input_port is None:
-        input_port = open_input_port()
+    connect()
     return input_port is not None
 
 def send_sysex(msg_type, obj):
@@ -301,6 +348,8 @@ SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0010
 GWL_EXSTYLE = -20
 WS_EX_TOPMOST = 0x0008
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+SYNCHRONIZE = 0x00100000
+WAIT_OBJECT_0 = 0
 
 # Own DLL instances with explicit signatures, so 64-bit window handles aren't
 # truncated and other ctypes users in the process are unaffected
@@ -355,6 +404,7 @@ kernel32.OpenProcess.restype = wintypes.HANDLE
 kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
                                                 ctypes.POINTER(wintypes.DWORD)]
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
 user32.GetSystemDpiForProcess.argtypes = [wintypes.HANDLE]
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
@@ -1265,7 +1315,4 @@ def run_export_notes(before_shortcut, otherwise, request, window_warnings):
 # Open the ports on first import: the output fails loudly if loopMIDI isn't
 # running, the input is opened now so script output is captured from the start
 # (None, and retried on use, if the port doesn't exist yet).
-if output_port is None:
-    output_port = open_output_port()
-if input_port is None:
-    input_port = open_input_port()
+connect()
