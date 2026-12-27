@@ -6,6 +6,7 @@ import collections
 import contextlib
 import difflib
 import functools
+import glob
 import inspect
 import json
 import math
@@ -36,7 +37,7 @@ from fl_bridge import (CC_TEMPO_LSB, CC_TEMPO_MSB, CC_TEMPO_REPLY_LSB, CC_TEMPO_
                        screen_colors, send, tempo_replies, type_text, uncovered, window_dpi, window_rect,
                        window_title, mouse_parked, fl_is_in_front, ask_before_sound, stop_if_asked,
                        stop_later, close_window, exporting, file_name_box, foreground_window,
-                       press_button, refuse_if_exporting, set_text, turn_wheel)
+                       press_button, refuse_if_exporting, set_text, turn_wheel, no_reply)
 
 
 def list_midi_ports():
@@ -141,8 +142,7 @@ def get_tempo(timeout: float = 2.0):
             bpm = ((msb << 7) | msg.value) / 10
             return int(bpm) if bpm.is_integer() else bpm
 
-    raise FLStudioError(f"No tempo reply from FL Studio within {timeout}s. Check that FL Studio's MIDI output "
-                        f"'{INPUT_PORT_NAME}' is enabled with the same port number as the Test Controller input.")
+    raise no_reply(timeout)
 
 def get_fl_log(lines: int = 50, contains: str = "", clear: bool = False):
     """
@@ -4920,9 +4920,26 @@ def in_background(work, *args):
     threading.Thread(target=run, daemon=True).start()
     return future
 
-def cancel_export(path):
+def split_files(path):
+    """The files next to path named as FL names those it makes with "Split mixer tracks" on:
+    <path's name>_<mixer track>, for WAV and FLAC"""
+    return sorted(path.parent.glob(f"{glob.escape(path.stem)}_*{path.suffix}"))
+
+def exported_files(path, started):
+    """What an export to path that began at started (time.time()) has made so far: path (a new file),
+    or with "Split mixer tracks" on a file for each mixer track (FL deletes the empty ones at the end)"""
+    if path.exists():
+        return [path]
+    files = []
+    for file in split_files(path):
+        with contextlib.suppress(FileNotFoundError):
+            if file.stat().st_mtime >= started:
+                files.append(file)
+    return files
+
+def cancel_export(path, started):
     """Close the windows start_export opened, the top one first (the first can still be about to open), which
-    also stops FL's export, and delete what it wrote to path"""
+    also stops FL's export, and delete what it wrote"""
     give_up = time.time() + 5
     end = time.time() + 1.5
     while time.time() < min(end, give_up):
@@ -4931,11 +4948,13 @@ def cancel_export(path):
             close_window(window)
             end = time.time() + 0.5
         time.sleep(0.1)
-    with contextlib.suppress(OSError):  # (FL can still have it open)
-        path.unlink(missing_ok=True)
+    for file in exported_files(path, started):
+        with contextlib.suppress(OSError):  # (FL can still have it open)
+            file.unlink()
 
-def start_export(path):
-    """Have FL (in front) export what it would play now to path, a new file; returns once it has begun"""
+def start_export(path, started):
+    """Have FL (in front) export what it would play now to path, a new file; returns once it has begun.
+    started: time.time() from before"""
     try:
         press_keys(VK_CONTROL, VK_R)
         dialog = wait_for(lambda: fl_top_window("#32770"), bool, 5, every=0.05)
@@ -4948,10 +4967,10 @@ def start_export(path):
             shown = f": FL shows {window_title(box)!r}" if box else ""
             raise FLStudioError(f"FL's export window didn't open{shown}.")
         press_keys(VK_RETURN)
-        if not wait_for(lambda: path.exists() or not exporting(), bool, 5, every=0.05):
+        if not wait_for(lambda: exported_files(path, started) or not exporting(), bool, 5, every=0.05):
             raise FLStudioError("FL's export didn't start.")
     except BaseException:
-        cancel_export(path)
+        cancel_export(path, started)
         raise
 
 def put_view_back(before):
@@ -4976,6 +4995,13 @@ def begin_export(path, bars, pattern, ok):
         raise FLStudioError("FL is recording: stop it first.")
     if fl_request("get_mixer_track", track=0)["muted"]:
         raise FLStudioError("The Master track is muted: FL exports nothing then.")
+    if not ok:
+        tracks = {f"{path.stem}_{name}{path.suffix}".lower() for name in fl_request("mixer_names")}
+        split = [file.name for file in split_files(path) if file.name.lower() in tracks]
+        if split:
+            raise FLStudioError(f"{split[0]} exists in {path.parent}, named as FL names a mixer track's file: with \"Split mixer "
+                                f"tracks\" on, this export would replace it{f' and {len(split) - 1} more' if split[1:] else ''}. "
+                                "ok=true allows that: ask the user first unless you made it.")
     if pattern:
         view = {"mode": "pattern", "pattern": pattern}
     else:
@@ -5004,10 +5030,10 @@ def begin_export(path, bars, pattern, ok):
                 if fl_request("focus_any"):
                     exits.callback(warn_if_fails, warnings, "Couldn't hide the channel rack again",
                                    fl_request, "focus_any", show=False)
-                start_export(path)
+                start_export(path, started)
         except StoppedByUser:
-            if path.exists():  # it had begun
-                cancel_export(path)
+            if exported_files(path, started):  # it had begun
+                cancel_export(path, started)
             raise
         return in_background(finish_export, path, started, expected, replaced, exits.pop_all(), warnings)
 
@@ -5016,10 +5042,7 @@ def finish_export(path, started, expected, replaced, exits, warnings):
     with exits:  # (puts a replaced file back if FL made none with its name)
         while exporting():
             time.sleep(0.1)
-        # With "Split mixer tracks" on, FL makes a file for each mixer track, named after path
-        files = [path] if path.exists() else sorted(
-            file for file in path.parent.glob("*" + path.suffix)
-            if file.name.startswith(path.stem) and file.stat().st_mtime >= started)
+        files = exported_files(path, started)
     if not files:
         raise FLStudioError("FL exported nothing: was its export window closed?")
     seconds = audio.seconds(files[0])
@@ -5037,10 +5060,11 @@ def finish_export(path, started, expected, replaced, exits, warnings):
 
 def export_audio(file: str = "", bars: str = "", pattern: str = "", ok: bool = False):
     """
-    Export the open song to an audio file. Returns {"file", "seconds"}.
+    Export the open song to an audio file. Returns {"file", "seconds"}; with "Split mixer tracks" on (WAV,
+    FLAC) {"files", "seconds"}: one per mixer track.
     file: absolute path, or a name in FL's Audio\\Rendered folder (default: the song's); its ending
     picks wav (default), mp3, ogg, flac or m4a. bars: "25-41" or one bar "25"; pattern: number, or name
-    or its start: only that. ok: true to replace an existing file.
+    or its start: only that. ok: true to replace existing files.
     Quality and "Split mixer tracks" are as last set in FL's export window. FL comes to the front for
     about 2 s, stops playing, and answers no other tools until it's done. If a long export isn't done
     in 45 s, the reply says so: call again with the same file for its result.

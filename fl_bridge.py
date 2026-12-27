@@ -303,6 +303,19 @@ def refuse_if_exporting():
     if exporting():
         raise FLStudioError("FL Studio is exporting (its export window is open): it answers nothing until that's done.")
 
+def no_reply(timeout):
+    """The error for a request FL Studio didn't answer in timeout seconds, with the likely reason"""
+    windows, loopmidi = fl_windows(), loopmidi_pid()
+    if not windows:
+        why = "It isn't open."
+    elif loopmidi and process_started(loopmidi) > process_started(window_process(windows[0][0])[0]):
+        why = ("loopMIDI was started after FL, so FL may not use its port yet: ask the user to press "
+               "\"Refresh device list\" in FL's MIDI settings (F10).")
+    else:
+        why = (f"Check in FL's MIDI settings (F10) that '{INPUT_PORT_NAME}' is enabled as input and output with the same "
+               "port number, and that the Test Controller script is loaded and up to date.")
+    return FLStudioError(f"No reply from FL Studio within {timeout}s. {why}")
+
 def fl_request(cmd, timeout=10.0, **args):
     """Run a command in the FL Studio script and return its result"""
     stop_if_asked()
@@ -316,8 +329,7 @@ def fl_request(cmd, timeout=10.0, **args):
         try:
             reply = replies.get(timeout=timeout)
         except queue.Empty:
-            raise FLStudioError(f"No reply from FL Studio within {timeout}s. Check that the Test Controller "
-                                "script is loaded and up to date (reload it in MIDI Settings).")
+            raise no_reply(timeout) from None
     finally:
         del _pending_replies[request_id]
     if not reply["ok"]:
@@ -403,6 +415,7 @@ kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 kernel32.OpenProcess.restype = wintypes.HANDLE
 kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
                                                 ctypes.POINTER(wintypes.DWORD)]
+kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
 user32.GetSystemDpiForProcess.argtypes = [wintypes.HANDLE]
@@ -418,6 +431,16 @@ def process_path(pid):
     found = kernel32.QueryFullProcessImageNameW(process, 0, path, ctypes.byref(size))
     kernel32.CloseHandle(process)
     return path.value if found else ""
+
+def process_started(pid):
+    """When a process started, in 100 ns since 1601; 0 if unknown"""
+    process = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not process:
+        return 0
+    started, *others = (ctypes.c_ulonglong() for _ in range(4))
+    kernel32.GetProcessTimes(process, *map(ctypes.byref, (started, *others)))
+    kernel32.CloseHandle(process)
+    return started.value
 
 def window_process(hwnd):
     """(process id, program path) of the process that owns a window; path is '' if unknown"""
