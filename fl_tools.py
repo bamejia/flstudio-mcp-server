@@ -2064,7 +2064,8 @@ def place_pattern(pattern: str, bar: float, track: str = "1"):
     allows it). pattern: number, or name or its start. bar: 1 = song start, in whole beats
     (3.25 = bar 3 beat 2 in 4/4). track: playlist track number or name; the spot must be free.
     Returns FL's "start for length" (bar:step:tick). FL comes to the front; FL windows over the
-    playlist hide for a moment; selects the draw tool; the playlist snaps to steps meanwhile.
+    playlist hide for a moment; selects the draw tool; the playlist snaps to steps, and can zoom in,
+    meanwhile.
     """
     require("mouse", "focus")  # before any change, so a refusal leaves FL as it was
     timing = fl_request("playlist_view")
@@ -2073,24 +2074,34 @@ def place_pattern(pattern: str, bar: float, track: str = "1"):
         placed = draw_clip(view, ticks)
     return with_warnings(clip_text(placed, view.ppq, view.bars), view.warnings)
 
+# Zoomed far out, the few pixels of a 16th step can all still show the clip that ends where it starts:
+# then the playlist is zoomed in until a step is this many pixels wide
+CLIP_STEP_PX = 24
+
+def draw_spot(view, ticks, y):
+    """The x near a time, on empty grid at y, where FL's draw tool starts a clip at that time (it takes the
+    16th step nearest the click), or None. Raises if a clip is there."""
+    x0, right = view.x_at(ticks), view.grid[2] - 1
+    there = view.clip_at(min(x0 + 2, right), y)
+    if there and there[0] <= ticks < sum(there):
+        raise FLStudioError(f"Track {view.track} has a clip at {tick_text(ticks, view.ppq, view.bars)}; nothing placed.")
+    for x in sorted(range(max(x0 - 4, view.grid[0]), min(x0 + 4, right) + 1), key=lambda x: abs(x - x0)):
+        shown = hint_ticks(view.checked(x, y), view.ppq, view.bars)
+        if shown is not None and abs(shown - ticks) < view.ppq // 8:
+            return x
+    return None
+
 def draw_clip(view, ticks, take=None):
     """Put a clip on view's track with FL's draw tool; returns it as clip_at. take: makes FL's draw tool
     draw the one wanted, once the spot is known to be free (default: it already does)."""
-    y, half_step = view.row_low(), view.ppq // 8
-    # The draw tool starts the clip at the 16th step nearest the click: click where the hint shows the
-    # target time (within half a step), on empty grid
-    x0, spot = round(view.x_of(ticks)), None
-    there = view.clip_at(x0 + 2, y)
-    taken = there and there[0] <= ticks < sum(there)
-    near = range(max(x0 - 4, view.grid[0]), x0 + 5)
-    for x in [] if taken else sorted(near, key=lambda x: abs(x - x0)):
-        shown = hint_ticks(view.checked(x, y), view.ppq, view.bars)
-        if shown is not None and abs(shown - ticks) < half_step:
-            spot = x
-            break
+    y = view.row_low()
+    spot = draw_spot(view, ticks, y)
     if spot is None:
-        raise FLStudioError(f"Track {view.track} has a clip at {tick_text(ticks, view.ppq, view.bars)} "
-                            "or the time couldn't be found there; nothing placed.")
+        view.zoom_in(view.ppq // 4, CLIP_STEP_PX)
+        spot = draw_spot(view, ticks, y)
+    if spot is None:
+        raise FLStudioError(f"Couldn't find {tick_text(ticks, view.ppq, view.bars)} free on track {view.track}; "
+                            "nothing placed.")
     view.snap(SNAP_STEP)  # the draw tool puts the clip on the playlist's snap
     if take is not None:
         take()
@@ -2147,6 +2158,24 @@ def place_audio(clip: str, bar: float, track: str = "1"):
             warnings += rack_filter_back(rack, name)
     return with_warnings({"channel": name, "clip": clip_text(placed, view.ppq, view.bars)}, warnings)
 
+# FL's hint names a clip up to 2 px past its end, where a right-click doesn't delete it
+CLIP_END_PX = 3
+
+def clip_spot(view, ticks):
+    """(x, y, clip) where a right-click deletes the clip covering a time on view's track (clip as clip_at), or
+    None: no clip, or it's too narrow at this zoom"""
+    # Half a 16th step in, then closer to the time: the clip can end soon after it
+    for part in (8, 16, 32, 96):
+        x = view.x_at(ticks + view.ppq // part)
+        # (over an automation clip's body the hint is about its points: then its title bar)
+        for y in (view.row_low(), view.row()[0] + round(3 * window_scale(view.form))):
+            clip = view.clip_at(x, y)
+            if clip and clip[0] <= ticks < sum(clip):
+                inside = min(x, round(view.x_of(sum(clip))) - CLIP_END_PX)
+                if inside == x or (inside > view.x_of(clip[0]) and view.clip_at(inside, y) == clip):
+                    return inside, y, clip
+    return None
+
 def delete_clip(bar: float, track: str):
     """
     Delete the playlist clip covering a time on a track (mouse: only while the user allows it):
@@ -2157,15 +2186,14 @@ def delete_clip(bar: float, track: str):
     timing = fl_request("playlist_view")
     ticks = clip_ticks(bar, timing["ppq"], song_bars())
     with PlaylistMouse(track, ticks) as view:
-        x = view.x_of(ticks + timing["ppq"] // 8)
-        # (over an automation clip's body the hint is about its points: then its title bar)
-        for y in (view.row_low(), view.row()[0] + round(3 * window_scale(view.form))):
-            clip = view.clip_at(x, y)
-            if clip and clip[0] <= ticks < clip[0] + clip[1]:
-                break
-        else:
+        found = clip_spot(view, ticks)
+        if found is None:
+            view.zoom_in(view.ppq // 4, CLIP_STEP_PX)
+            found = clip_spot(view, ticks)
+        if found is None:
             raise FLStudioError(f"No clip covers {tick_text(ticks, view.ppq, view.bars)} on track {view.track}; "
                                 "nothing deleted.")
+        x, y, clip = found
         draw_tool()
         hover(x, y)
         click(x, y, "right")
@@ -5148,9 +5176,14 @@ def start_export(path, started):
 
 def put_view_back(before):
     """Set FL's view to before (song_view's reply) until it holds: right after an export FL can still
-    move the playhead"""
-    if not wait_for(lambda: fl_request("song_view", **before) == before, bool, 3):
+    move the playhead, or lose the request"""
+    if not wait_for(lambda: fl_request("song_view", timeout=1, **before) == before, bool, 3):
         raise FLStudioError("FL kept changing them")
+
+def wait_for_answer():
+    """Wait until FL answers again: what's sent just as an export ends can get lost, so ask again each second"""
+    with contextlib.suppress(FLStudioError):  # then what needs FL next says so
+        wait_for(lambda: fl_request("transport_state", timeout=1), bool, 10)
 
 def begin_export(path, bars, pattern, ok):
     """Start FL's export to path (export_audio's arguments); returns finish_export's Future"""
@@ -5203,6 +5236,7 @@ def begin_export(path, bars, pattern, ok):
                 if fl_request("focus_any"):
                     exits.callback(warn_if_fails, warnings, "Couldn't hide the channel rack again",
                                    fl_request, "focus_any", show=False)
+                exits.callback(wait_for_answer)  # last, so it runs before the others
                 start_export(path, started)
         except StoppedByUser:
             if exported_files(path, started):  # it had begun
