@@ -730,6 +730,24 @@ def replace_notes(channel: str, file: str, track: str = "0", pattern: str = ""):
                         f"{len(off_add)} file notes missing.")
     return with_warnings(result, warnings)
 
+def history_arrived(position, goal):
+    """undo_state once FL is at position goal in its history, or has stopped moving away from position. FL 2026 takes
+    the steps one by one after the request, and can lose a request while a step adds or removes a plugin."""
+    moved, deadline = time.time(), time.time() + 20
+    while True:
+        try:
+            state = fl_request("undo_state", timeout=0.5)
+        except FLStudioError:
+            if time.time() > deadline:
+                raise
+            moved = time.time()  # busy with a step
+            continue
+        if state["position"] != position:
+            position, moved = state["position"], time.time()
+        if position == goal or time.time() - moved > 0.5:
+            return state
+        time.sleep(0.02)
+
 def move_history(steps, undo):
     """Undo (or redo) steps actions and return FL's "position/length" hint. The API
     says negative undoes, but FL 21 swapped related functions, so check which way the
@@ -738,11 +756,12 @@ def move_history(steps, undo):
         raise ValueError("steps must be at least 1")
     delta = -steps if undo else steps
     before = fl_request("undo_state")["position"]
+    goal = max(before - delta, 0)
     fl_request("undo_move", delta=delta)
-    after = fl_request("undo_state")
+    after = history_arrived(before, goal)
     if after["position"] != before and (after["position"] > before) != undo:
         fl_request("undo_move", delta=-2 * delta)  # went the wrong way: go back past the start
-        after = fl_request("undo_state")
+        after = history_arrived(after["position"], goal)
     return after["hint"]
 
 def undo(steps: int = 1):
@@ -760,7 +779,8 @@ def open_song():
 
 def open_box():
     """A message box or dialog FL has open (it holds up FL's script), or None"""
-    return fl_top_window("TMsgForm") or fl_top_window("#32770")
+    # TFLMsgForm: a warning with its own buttons, such as saving with a trial plugin in the song
+    return fl_top_window("TMsgForm") or fl_top_window("TFLMsgForm") or fl_top_window("#32770")
 
 def save(ok: bool = False):
     """
@@ -2137,10 +2157,13 @@ def delete_clip(bar: float, track: str):
     timing = fl_request("playlist_view")
     ticks = clip_ticks(bar, timing["ppq"], song_bars())
     with PlaylistMouse(track, ticks) as view:
-        y = view.row_low()
         x = view.x_of(ticks + timing["ppq"] // 8)
-        clip = view.clip_at(x, y)
-        if clip is None or not clip[0] <= ticks < clip[0] + clip[1]:
+        # (over an automation clip's body the hint is about its points: then its title bar)
+        for y in (view.row_low(), view.row()[0] + round(3 * window_scale(view.form))):
+            clip = view.clip_at(x, y)
+            if clip and clip[0] <= ticks < clip[0] + clip[1]:
+                break
+        else:
             raise FLStudioError(f"No clip covers {tick_text(ticks, view.ppq, view.bars)} on track {view.track}; "
                                 "nothing deleted.")
         draw_tool()
@@ -2480,13 +2503,18 @@ class ArrangementMenu:
             raise FLStudioError(f"Unexpected rename box title {title!r}.")
         return {"current": match[1], "index": current, "count": count}
 
+def jog_arrangement(step):
+    """Switch to the next (step 1) or previous (-1) arrangement; its name, or None if there was none"""
+    return (fl_request("arrangement_jog", step=step)
+            or wait_for(lambda: fl_request("arrangement_jog"), bool, 0.5, every=0.03))
+
 def current_arrangement():
     """The current arrangement's name: FL's hint names an arrangement after a switch to it, so
     switch to a neighbor and back (needs two or more)"""
-    step = 1 if fl_request("arrangement_jog", step=1) is not None else -1
-    if step == -1 and fl_request("arrangement_jog", step=-1) is None:
+    step = 1 if jog_arrangement(1) is not None else -1
+    if step == -1 and jog_arrangement(-1) is None:
         raise FLStudioError("FL didn't switch arrangements.")
-    name = fl_request("arrangement_jog", step=-step)
+    name = jog_arrangement(-step)
     if name is None:
         raise FLStudioError("FL didn't switch back to the current arrangement.")
     return name
@@ -2498,7 +2526,7 @@ def jog_to(index, state):
     step, steps = (1, ahead) if ahead <= state["count"] / 2 else (-1, state["count"] - ahead)
     name = state["current"]
     for _ in range(steps):
-        name = fl_request("arrangement_jog", step=step)
+        name = jog_arrangement(step)
         if name is None:
             raise FLStudioError("FL didn't switch arrangements.")
     return name
@@ -2508,7 +2536,7 @@ def arrangement_names(state):
     names = [None] * state["count"]
     names[state["index"] - 1] = state["current"]
     for k in range(1, state["count"] + 1):
-        name = fl_request("arrangement_jog", step=1)
+        name = jog_arrangement(1)
         i = (state["index"] - 1 + k) % state["count"]
         if name is None or (names[i] is not None and name != names[i]):
             raise FLStudioError("FL's arrangements changed while reading them.")
@@ -2732,10 +2760,13 @@ def record_ramp(param, points, args, seconds):
     """Play FL recording and send the ramp's values until its last point"""
     start = fl_request("automation_start", param=param, points=points, **args)
     deadline = time.time() + seconds + 10
-    sent, done = 0, False
+    sent, done, early = 0, False, False
     try:
+        # (FL 2026 starts a few ms after the request; a tick would take it for stopped)
+        wait_for(lambda: fl_request("transport_state"), lambda state: state["playing"], 2, every=0.003)
         while not done and time.time() < deadline:
-            done = fl_request("automation_tick")["done"]
+            tick = fl_request("automation_tick")
+            done, early = tick["done"], tick["early"]
             sent += 1
             time.sleep(0.005)
     finally:
@@ -2744,6 +2775,8 @@ def record_ramp(param, points, args, seconds):
             fl_request("record", on=False)
     if not done:
         raise FLStudioError("Recording didn't reach the last point in time; FL was stopped.")
+    if early:
+        raise FLStudioError("FL stopped playing before the last point; what it recorded until then stands.")
     return dict(start, values=sent)
 
 # No API makes automation clips; FL's Tools > Last tweaked > Create automation clip does, for
@@ -2759,7 +2792,8 @@ CURVES = ["smooth", "hold", "single curve", "single curve 2", "single curve 3", 
 CURVE_ALIASES = {"linear": None, "lin": None, "l": None, "step": "hold", "h": "hold", "s": "smooth",
                  "sine": "half sine", "single curve 1": "single curve", "double curve 1": "double curve"}
 TOOLS_MENU_X = 0.858  # the middle of TOOLS across FL's main menu bar
-TOOLS_MENU = (445, "brrrrhrrrrrhrrhrrhrrb")  # the Tools menu (two columns): its width at 100%, its parts (menu_px)
+# The Tools menu (two columns), FL 2025's and FL 2026's: its width at 100%, its first column's parts (menu_px)
+TOOLS_MENUS = (445, "brrrrhrrrrrhrrhrrhrrb"), (448, "brrrrrrhrrrrrhrrhrrhrrrhrrb")
 CREATE_CLIP_ROW, COPY_VALUE_ROW = "bhhrrrrrs", "bhhrrrrrsrrhrrh"  # what's above these in its Last tweaked submenu
 POINT_GAP = 8  # px at 100% scaling: points closer than this get the playlist zoomed in (their hints mix)
 SNAP_CELL = 2.8  # px (100%) a snap cell needs for a click to land in it (a miss is placed again)
@@ -2878,7 +2912,7 @@ def last_tweaked_item(row):
     time.sleep(0.2)  # drawn
     tools = opened[0]
     left, top, right, bottom = window_rect(tools)
-    if not menu_like((right - left, bottom - top), TOOLS_MENU):
+    if not any(menu_like((right - left, bottom - top), menu) for menu in TOOLS_MENUS):
         raise FLStudioError("The menu that opened isn't FL's Tools menu as expected "
                             f"({right - left}x{bottom - top} px).")
     scale = menu_scale()
@@ -3664,9 +3698,22 @@ def sample_file(file):
     audio.seconds(path)  # raises if it's no audio
     return path
 
+FL_2026_API = 41  # general.getVersion(): 40 in FL 25.2.5, 46 in 26.2.3
+LOADING_TIMEOUT = 2.0  # for requests while a plugin loads: FL 2026 can lose one then
+
+def settled(read, hold=0.3, timeout=10.0):
+    """read()'s value once it has stayed the same for hold seconds, or the last one at the timeout"""
+    value, since = read(), time.time()
+    deadline = since + timeout
+    while time.time() < min(since + hold, deadline):
+        time.sleep(0.05)
+        if (now := read()) != value:
+            value, since = now, time.time()
+    return value
+
 def open_preset(preset):
     """Add a channel by opening its preset in FL (the caller keeps the focus); returns (index, name)"""
-    names = lambda: [c["name"] for c in fl_request("get_channel_names")]
+    names = lambda: [c["name"] for c in fl_request("get_channel_names", timeout=LOADING_TIMEOUT)]
     before = names()
     more = lambda now: len(now) > len(before)
     try:
@@ -3679,6 +3726,8 @@ def open_preset(preset):
             move_history(1, undo=True)
         raise
     index = next((i for i, (a, b) in enumerate(zip(after, before)) if a != b), len(before))
+    if fl_request("api_version") >= FL_2026_API:  # other names come first there: Sampler, Generator, Fruity Wrapper
+        after = settled(lambda: wait_for(names, more, 5.0))
     return index, after[index]
 
 def add_sample_channel(sample, kind, name):
@@ -3707,9 +3756,9 @@ def add_sample(file: str, name: str = "", link: bool = False):
         return with_warnings(name, warnings)
     return with_warnings({"channel": name, "mixer_track": assign_free_mixer_track(str(index), warnings)}, warnings)
 
-def effect_names(index):
+def effect_names(index, timeout=10.0):
     """{slot: plugin} of a mixer track's effects"""
-    return {e["slot"]: e["plugin"] for e in fl_request("get_mixer_track", track=index)["effects"]}
+    return {e["slot"]: e["plugin"] for e in fl_request("get_mixer_track", timeout=timeout, track=index)["effects"]}
 
 def channel_on_track(index, selected, warnings):
     """A channel on mixer track index (the selected one first) for FL's browser to load an
@@ -3732,10 +3781,32 @@ def channel_on_track(index, selected, warnings):
                     "moment (FL's browser loads onto the selected channel's track): 3 undo steps.")
     return channel["index"], channel["mixer_track"]
 
+@contextlib.contextmanager
+def channel_decides(channel, file):
+    """FL 2026's browser loads an effect onto the mixer track of the channel whose window had the focus last,
+    if any is open, not the selected channel's: then this channel's window is shown meanwhile (FL in front,
+    the browser at the file, as before)."""
+    shown = plugin_window_titles()
+    if fl_request("api_version") < FL_2026_API or not shown:
+        yield
+        return
+    fl_request("channel_window", channel=channel, show=True)
+    opened = len(wait_for(plugin_window_titles, lambda now: len(now) > len(shown), 0.5, every=0.05)) > len(shown)
+    try:
+        fl_request("select", focus="browser")
+        time.sleep(0.2)
+        if browser()["items"][0][0].lower() != file.lower():
+            raise FLStudioError("FL Studio's browser moved off the plugin, so nothing was loaded. Try again.")
+        yield
+    finally:
+        if opened:
+            fl_request("channel_window", channel=channel, show=False)
+
 def replace_effect(index, slot, same, warnings):
     """Load the browser's selected effect over a mixer slot's (FL in front, the browser at the
     file); False if nothing changed. same: the slot already holds that plugin."""
-    state = lambda: (fl_request("undo_state")["hint"], effect_names(index).get(slot))
+    state = lambda: (fl_request("undo_state", timeout=LOADING_TIMEOUT)["hint"],
+                     effect_names(index, LOADING_TIMEOUT).get(slot))
     before = state()
     # Enter once loaded nothing here, so it's pressed again when nothing changed. Not for the
     # same plugin: then only the undo history shows the load, and a full one may not
@@ -3838,10 +3909,14 @@ def add_effect(plugin: str, track: str, slot: int | None = None):
                 # Routed only now, so a failed walk leaves no routing undo steps behind
                 channel, route_back = channel_on_track(index, previous["channel"], warnings)
                 fl_request("select", channel=channel)
-                start = fl_request("undo_state")
-                browser_enter()
-                after = wait_for(lambda: effect_names(index), lambda n: n != used, 15.0)
+                with channel_decides(channel, parts[-1]):
+                    start = fl_request("undo_state")
+                    browser_enter()
+                    after = wait_for(lambda: effect_names(index, LOADING_TIMEOUT), lambda n: n != used, 15.0)
                 new = [s for s in after if s not in used]
+                if after == used and (steps := history_added(start)):
+                    move_history(steps, undo=True)
+                    raise FLStudioError(f"FL loaded {name} onto another mixer track; that was undone.")
                 if after != used and not new:  # a window close_effect_windows didn't know was open
                     move_history(history_added(start) or 1, undo=True)
                     raise FLStudioError(f"FL replaced an effect with {name} instead of adding it; that was undone. "
@@ -3856,8 +3931,8 @@ def add_effect(plugin: str, track: str, slot: int | None = None):
 
 # No API moves or deletes an effect. In the mixer's list of the current track's slots, Shift+wheel over a
 # slot swaps it with the one below or above, and a slot's arrow opens its menu. Its rows differ by plugin
-# but end the same way above its first section header: Replace, Delete..., a separator, Patcherize,
-# Patcherize all. Headers are bands of one color. Sizes: px at 100% scaling.
+# but end the same way above its first section header: Replace, Delete..., a separator, (FL 2026: Delete slot...,
+# Insert slot..., a separator,) Patcherize, Patcherize all. Headers are bands of one color. Sizes: px at 100% scaling.
 FX_ARROW_X = 10.4  # from the list's left
 FX_HEADERS = 3  # at least, in every effect's menu
 FX_BOXES = ("TMsgForm", "TNameEditForm")
@@ -3893,10 +3968,16 @@ def slot_list(index, count, warnings):
 
         def spot(slot, arrow=False):
             # The slots fill the list (known for 10; if FL 2026 shows another count otherwise, its hint tells)
-            x, y = left + FX_ARROW_X * scale, top + (bottom - top) * (slot + 0.5) / count
+            x, middle = left + FX_ARROW_X * scale, lambda n: top + (bottom - top) * (n + 0.5) / count
+            y = middle(slot)
             # Checked at the arrow: over a plugin's name the hint can be its latency
             named = lambda hint: re.search(rf"\bslot {slot + 1}\b", hint)
-            hint = wait_for(lambda: hint_at(x, y, clear), named, 1, every=0.05)  # (late in a mixer just shown)
+            def look():
+                hint = hint_at(x, y, clear)
+                if not named(hint):  # late in a mixer just shown; in FL 2026 an old one until the mouse was elsewhere
+                    hover(x, middle((slot + 1) % count))
+                return hint
+            hint = wait_for(look, named, 1, every=0.05)
             if not named(hint):
                 raise FLStudioError(f"Couldn't find effect slot {slot} in the mixer (FL's hint there: {hint!r}).")
             return (x if arrow else (left + right) // 2), y
@@ -3949,17 +4030,18 @@ def move_effect(track: str, slot: int, to: int):
                 raise FLStudioError(f"FL didn't move the effect from slot {at} to {at + step}; its moves were undone.")
     return with_warnings(effect_names(index), warnings)
 
-def delete_row(rect):
-    """The y of Delete's middle in the open menu of an effect slot, told by the headers and the separator below it"""
+def delete_row(rect, below):
+    """The y of Delete's middle in the open menu of an effect slot, told by the headers and the separators below it.
+    below: the parts (menu_px) between Delete and the first header"""
     left, top, _, bottom = rect
     # Left of the icons (a menu too tall for the screen goes on in a second column)
     runs = color_runs(screen_colors(left + round(3 * menu_scale()), range(top, bottom)))
     headers = [run for run in runs if abs(run[1] - run[0] - menu_px("h")) <= 2]
     if len(headers) >= FX_HEADERS and all(close_color(run[2], headers[0][2]) for run in headers):
         header = headers[0][0]
-        line = header - menu_px("rr") - menu_px("s") / 2
-        if any(run[1] - run[0] <= 3 and abs((run[0] + run[1]) / 2 - line) <= 2 for run in runs):
-            return top + header - row_middle("srr")
+        lines = [header - menu_px(below[i + 1:]) - menu_px("s") / 2 for i, part in enumerate(below) if part == "s"]
+        if all(any(run[1] - run[0] <= 3 and abs((run[0] + run[1]) / 2 - line) <= 2 for run in runs) for line in lines):
+            return top + header - row_middle(below)
     raise FLStudioError("The effect's menu isn't as expected; nothing was chosen.")
 
 def remove_effect(track: str, slot: int):
@@ -3980,7 +4062,8 @@ def remove_effect(track: str, slot: int):
                 raise FLStudioError("The effect's menu didn't open.")
             time.sleep(0.2)  # drawn
             rect = window_rect(menus[0])
-            click(rect[0] + MENU_ITEM_X * menu_scale(), delete_row(rect))
+            below = "srrsrr" if fl_request("api_version") >= FL_2026_API else "srr"
+            click(rect[0] + MENU_ITEM_X * menu_scale(), delete_row(rect, below))
             try:
                 if not wait_for(lambda: foreground_class() == "TMsgForm", bool, 1.5, every=0.05):
                     if box := open_box():
@@ -4011,7 +4094,7 @@ SEND_ROW_UP_NO_BAR = 41  # above the strips' bottom when every insert fits (no s
 SEND_ROW_SEARCH = (0, 4, -4, 8, -8, 12, -12, 16, -16)  # px tried around that
 ROUTE_MENU = ("route", "route only", None, "sidechain", "sidechain only")  # None: a separator
 ROUTE_MENU_WIDTH, ROUTE_MENU_SLACK = 167.2, 8
-SIDECHAIN_HINT = "Sidechain input number"
+SIDECHAIN_HINTS = "Sidechain input number", "Sidechain input: "  # FL 2025's, FL 2026's (with the input's name)
 LIMITER_TABS = 20  # the height of its LIMIT/COMP tabs at 100%
 SIDECHAIN_SPOT = (258, 19)  # the selector's middle, left of and above its window's bottom right corner
 SIDECHAIN_AREA = (360, 40)  # searched (from that corner) when it isn't at the spot
@@ -4266,7 +4349,7 @@ def sidechain_selector(form, clear):
     for dx, dy in [spot] + spots:
         x, y = right - dx * scale, bottom - dy * scale
         hint = hint_at(x, y, clear)
-        if hint.startswith(SIDECHAIN_HINT):
+        if hint.startswith(SIDECHAIN_HINTS):
             return x, y, scale
         seen.append(hint)
     raise FLStudioError(f"Couldn't find the Limiter's SIDECHAIN selector (hints: {list(dict.fromkeys(seen))[:8]}).")
@@ -4589,8 +4672,13 @@ def link_on_track(before, track, links, seen, warnings=None):
                                             f"playlist track {view.track}'s menu.")
                 _, menu_top, _, menu_bottom = window_rect(menus[0])  # the newest menu is in front
                 listed = round((menu_bottom - menu_top - menu_px("bb")) / menu_px("r"))
+                if listed != len(unlinked):  # FL 2026 leaves the audio and automation clips' channels out
+                    clips = fl_request("clip_channels")
+                    unlinked = [index for index in unlinked if index not in clips]
                 if listed != len(unlinked):
                     raise FLStudioError(f"FL lists {listed} channels to link, expected {len(unlinked)}.")
+                if before["index"] not in unlinked:
+                    raise FLStudioError(f"FL doesn't offer {before['name']}, a clip's channel.")
                 menu_keys(["down"] * (unlinked.index(before["index"]) + 1))
                 pressed = True
                 press_keys(VK_RETURN)
