@@ -15,3 +15,5 @@ logs/
 
 # Local state: what the user allows (set_permissions)
 permissions.json
+# There after the user's Esc until resume
+stopped.txt

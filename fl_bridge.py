@@ -149,6 +149,7 @@ def connect():
         drop_ports()
     if output_port and input_port:
         return
+    refuse_if_stopped()  # (a script started after the user's Esc)
     if output_port is None:
         output_port = open_output_port()
         _loopmidi = kernel32.OpenProcess(SYNCHRONIZE, False, loopmidi_pid() or 0)
@@ -235,7 +236,22 @@ class FLStudioError(Exception):
 class StoppedByUser(Exception):
     """The user pressed Esc (not an FLStudioError, so nothing retries it or carries on)"""
 
-stop_pressed = threading.Event()  # set by block_input when the user presses Esc
+STOPPED = ("Stopped: the user pressed Esc. Do nothing more in FL Studio (nor this again) until they say to continue; "
+           "then call resume.")
+STOP_FILE = Path(__file__).with_name("stopped.txt")  # there from the user's Esc until resume: every process sees it
+heed_stops = True  # False in keyboard_listener: it only does what the user's own shortcuts ask
+
+def note_stop():
+    """The user pressed Esc: refuse_if_stopped raises from now on, in every process, until resume"""
+    with contextlib.suppress(OSError):
+        STOP_FILE.write_text(time.strftime("%Y-%m-%d %H:%M:%S"))
+
+def refuse_if_stopped():
+    """Raise if the user's Esc stopped the tools. Not while an error is being handled: that puts things back"""
+    if heed_stops and STOP_FILE.exists() and not sys.exc_info()[1]:
+        raise StoppedByUser(STOPPED)
+
+stop_pressed = threading.Event()  # set by block_input when the user presses Esc: the action stops at its next step
 
 _stops_held = 0  # how many stop_later blocks run
 
@@ -254,7 +270,7 @@ def stop_if_asked(held=False):
     a stop_later"""
     if stop_pressed.is_set() and (held or not _stops_held):
         stop_pressed.clear()
-        raise StoppedByUser("Stopped: the user pressed Esc. Don't run it again unless they ask.")
+        raise StoppedByUser(STOPPED)
 
 # --- What the user allows ------------------------------------------------------
 # The user switches these in chat (set_permissions): taking focus (bringing FL to
@@ -568,7 +584,10 @@ def fl_main_window():
             or (unowned or windows)[0][0])
     return main, {hwnd for hwnd, _ in windows}
 
-WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT = 13, 14, 0x12
+WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT, WM_TIMER = 13, 14, 0x12, 0x113
+ESC_PRESSED, ACTION_ENDED = 0x8000, 0x8001  # (WM_APP on) block_input's own messages
+ESC_WATCH = 5.0  # seconds after an action in which the user's Esc still counts (tools often follow each other)
+HOOK_RENEWAL = 2.0  # seconds: Windows drops a hook that answers too late without telling, so they're set anew
 RELEASES = {0x101, 0x105, 0x202, 0x205, 0x208, 0x20C}  # WM_(SYS)KEYUP, WM_L/R/M/XBUTTONUP
 INJECTED = {WH_KEYBOARD_LL: (8, 0x10), WH_MOUSE_LL: (12, 1)}  # where a hook's event has its flags, and the bit
 HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
@@ -580,32 +599,40 @@ user32.CallNextHookEx.restype = ctypes.c_ssize_t
 user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
 user32.PeekMessageW.argtypes = user32.GetMessageW.argtypes + [wintypes.UINT]
 user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+user32.SetTimer.restype = ctypes.c_size_t
 user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.GetAsyncKeyState.restype = ctypes.c_short
 kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 
-def block_input(ready, released):
-    """Thread body: swallow the user's mouse and keyboard until released (an Event) is set, and set
-    it and stop_pressed when they press Esc; ends when it gets WM_QUIT. ready: a queue that gets
-    (thread id, whether both hooks are in). Injected events (the tools' own) pass, and so do key
-    and button releases, so nothing stays held down. Windows drops the hooks if the process ends."""
-    esc_held = False
+def block_input(ready, released, ended, stops):
+    """Thread body: swallow the user's mouse and keyboard until released (an Event) is set, and set it when they
+    press Esc. After ACTION_ENDED (answered with ended, an Event) it only watches for Esc, ESC_WATCH seconds or until
+    WM_QUIT. The first Esc is noted for every process (note_stop); one during the action sets stop_pressed (if
+    stops) and is swallowed. ready: a queue that gets (thread id, whether both hooks are in). Injected events (the
+    tools' own) pass, and so do key and button releases, so nothing stays held down. Windows drops the hooks if
+    the process ends."""
+    thread_id = kernel32.GetCurrentThreadId()
+    esc_held = stopped = False
 
     def swallow(kind, message, event):
         """Whether to drop this event of the user's"""
-        nonlocal esc_held
+        nonlocal esc_held, stopped
+        locked = not released.is_set()
         if kind == WH_KEYBOARD_LL and wintypes.DWORD.from_address(event).value == VK_ESCAPE:
             if message in RELEASES:
                 esc_held = False
             elif esc_held:  # its repeats
                 return True
-            elif not released.is_set():
-                esc_held = True
+            elif not stopped:
+                stopped, esc_held = True, locked
                 released.set()
-                stop_pressed.set()
-                return True
-        return not released.is_set() and message not in RELEASES
+                if locked and stops:
+                    stop_pressed.set()
+                user32.PostThreadMessageW(thread_id, ESC_PRESSED, 0, 0)  # noted once the hook has answered
+                return locked
+        return locked and message not in RELEASES
 
     def hook(kind):
         offset, bit = INJECTED[kind]
@@ -616,39 +643,69 @@ def block_input(ready, released):
                 return 1
             return user32.CallNextHookEx(None, code, message, event)
         return HOOKPROC(proc)
+
+    def set_hook(kind):
+        return user32.SetWindowsHookExW(kind, procs[kind], kernel32.GetModuleHandleW(None), 0)
     message = wintypes.MSG()
     user32.PeekMessageW(ctypes.byref(message), None, 0, 0, 0)  # makes the thread's message queue
     procs = {kind: hook(kind) for kind in INJECTED}  # (kept: Windows calls them)
-    hooks = [user32.SetWindowsHookExW(kind, proc, kernel32.GetModuleHandleW(None), 0) for kind, proc in procs.items()]
+    hooks = {kind: set_hook(kind) for kind in procs}
     try:
-        ready.put((kernel32.GetCurrentThreadId(), all(hooks)))
-        while all(hooks) and user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:  # runs the hooks; 0: WM_QUIT
-            pass
+        blocked = all(hooks.values())
+        ready.put((thread_id, blocked))
+        user32.SetTimer(None, 0, int(HOOK_RENEWAL * 1000), None)
+        watch_timer = None
+        while blocked and user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:  # runs the hooks; 0: WM_QUIT
+            if message.message == ESC_PRESSED:
+                note_stop()
+            elif message.message == ACTION_ENDED:
+                user32.UnhookWindowsHookEx(hooks.pop(WH_MOUSE_LL))
+                ended.set()
+                if stopped:
+                    break
+                watch_timer = user32.SetTimer(None, 0, int(ESC_WATCH * 1000), None)
+            elif message.message == WM_TIMER and message.wParam == watch_timer:
+                break
+            elif message.message == WM_TIMER:
+                for kind, handle in hooks.items():
+                    hooks[kind] = set_hook(kind) or handle
+                    if hooks[kind] != handle:
+                        user32.UnhookWindowsHookEx(handle)
     finally:
-        for handle in filter(None, hooks):
+        for handle in filter(None, hooks.values()):
             user32.UnhookWindowsHookEx(handle)
 
+_esc_watch = None  # (thread, its id) of the last block_input, which may still watch for Esc
+
 @contextlib.contextmanager
-def input_blocked(warnings):
+def input_blocked(warnings, stops=True):
     """Block the user's mouse and keyboard until the action ends (the tools' own input passes), so
     nothing they press lands in FL. Their Esc gives them back at once and stops the action
-    (StoppedByUser) at its next step."""
+    (StoppedByUser) at its next step; for ESC_WATCH seconds after it, their Esc stops what comes next.
+    stops: False around what puts things back: Esc gives the input back and stops only what comes next."""
+    global _esc_watch
+    refuse_if_stopped()
+    stops = stops and not STOP_FILE.exists()  # (there: this puts things back after a stop)
     held_until = time.monotonic() + 1.0  # let the user finish a click or key press first
     while any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in range(1, 255)) and time.monotonic() < held_until:
         time.sleep(0.02)
-    ready, released = queue.Queue(), threading.Event()
-    thread = threading.Thread(target=block_input, args=(ready, released), daemon=True)
+    ready, released, ended = queue.Queue(), threading.Event(), threading.Event()
+    thread = threading.Thread(target=block_input, args=(ready, released, ended, stops), daemon=True)
     thread.start()
     thread_id, blocked = ready.get()
     if not blocked:
         warnings.append("Couldn't block your mouse and keyboard while FL had the focus (Esc won't stop it).")
+    if _esc_watch and _esc_watch[0].is_alive():  # this one sees Esc now
+        user32.PostThreadMessageW(_esc_watch[1], WM_QUIT, 0, 0)
     try:
         try:
             yield
         finally:
             released.set()  # (also if the thread can't end)
-            user32.PostThreadMessageW(thread_id, WM_QUIT, 0, 0)
-            thread.join(1.0)
+            if blocked:
+                user32.PostThreadMessageW(thread_id, ACTION_ENDED, 0, 0)
+                ended.wait(1.0)  # (an Esc is noted by then)
+                _esc_watch = thread, thread_id
         stop_if_asked(held=True)  # (what's being put back around it still is)
     finally:
         stop_pressed.clear()

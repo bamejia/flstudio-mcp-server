@@ -202,6 +202,7 @@ def run_listener():
     log.addHandler(handler)
     log.setLevel(logging.INFO)
     log.info("Started")
+    fl_bridge.heed_stops = False
     # String ids keep FL's replies to this listener apart from the MCP server's numbered requests
     fl_bridge._request_ids = (f"kb{n}" for n in itertools.count(1))
     threading.Thread(target=worker, daemon=True).start()
