@@ -2081,11 +2081,11 @@ CLIP_STEP_PX = 12
 def draw_spot(view, ticks, y):
     """The x near a time, on empty grid at y, where FL's draw tool starts a clip at that time (it takes the
     16th step nearest the click), or None. Raises if a clip is there."""
-    x0 = view.x_at(ticks)
-    there = view.clip_at(x0 + 2, y)
+    x0, right = view.x_at(ticks), view.grid[2] - 1
+    there = view.clip_at(min(x0 + 2, right), y)
     if there and there[0] <= ticks < sum(there):
         raise FLStudioError(f"Track {view.track} has a clip at {tick_text(ticks, view.ppq, view.bars)}; nothing placed.")
-    for x in sorted(range(max(x0 - 4, view.grid[0]), x0 + 5), key=lambda x: abs(x - x0)):
+    for x in sorted(range(max(x0 - 4, view.grid[0]), min(x0 + 4, right) + 1), key=lambda x: abs(x - x0)):
         shown = hint_ticks(view.checked(x, y), view.ppq, view.bars)
         if shown is not None and abs(shown - ticks) < view.ppq // 8:
             return x
@@ -2160,12 +2160,14 @@ def place_audio(clip: str, bar: float, track: str = "1"):
 
 def clip_spot(view, ticks):
     """(x, y, clip) where FL's hint shows the clip covering a time on view's track, as clip_at, or None"""
-    x = view.x_at(ticks + view.ppq // 8)
-    # (over an automation clip's body the hint is about its points: then its title bar)
-    for y in (view.row_low(), view.row()[0] + round(3 * window_scale(view.form))):
-        clip = view.clip_at(x, y)
-        if clip and clip[0] <= ticks < sum(clip):
-            return x, y, clip
+    # Half a 16th step in, then closer to the time: the clip can end soon after it
+    for part in (8, 16, 32, 96):
+        x = view.x_at(ticks + view.ppq // part)
+        # (over an automation clip's body the hint is about its points: then its title bar)
+        for y in (view.row_low(), view.row()[0] + round(3 * window_scale(view.form))):
+            clip = view.clip_at(x, y)
+            if clip and clip[0] <= ticks < sum(clip):
+                return x, y, clip
     return None
 
 def delete_clip(bar: float, track: str):
@@ -5168,8 +5170,8 @@ def start_export(path, started):
 
 def put_view_back(before):
     """Set FL's view to before (song_view's reply) until it holds: right after an export FL can still
-    move the playhead"""
-    if not wait_for(lambda: fl_request("song_view", **before) == before, bool, 3):
+    move the playhead, or lose the request"""
+    if not wait_for(lambda: fl_request("song_view", timeout=1, **before) == before, bool, 3):
         raise FLStudioError("FL kept changing them")
 
 def wait_for_answer():
