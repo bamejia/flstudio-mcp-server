@@ -3805,7 +3805,8 @@ def channel_decides(channel, file):
 def replace_effect(index, slot, same, warnings):
     """Load the browser's selected effect over a mixer slot's (FL in front, the browser at the
     file); False if nothing changed. same: the slot already holds that plugin."""
-    state = lambda: (fl_request("undo_state", timeout=LOADING_TIMEOUT)["hint"], effect_names(index, LOADING_TIMEOUT).get(slot))
+    state = lambda: (fl_request("undo_state", timeout=LOADING_TIMEOUT)["hint"],
+                     effect_names(index, LOADING_TIMEOUT).get(slot))
     before = state()
     # Enter once loaded nothing here, so it's pressed again when nothing changed. Not for the
     # same plugin: then only the undo history shows the load, and a full one may not
@@ -3973,7 +3974,7 @@ def slot_list(index, count, warnings):
             named = lambda hint: re.search(rf"\bslot {slot + 1}\b", hint)
             def look():
                 hint = hint_at(x, y, clear)
-                if not named(hint):  # late in a mixer just shown; or, in FL 2026, an old one until the mouse has been elsewhere
+                if not named(hint):  # late in a mixer just shown; in FL 2026 an old one until the mouse was elsewhere
                     hover(x, middle((slot + 1) % count))
                 return hint
             hint = wait_for(look, named, 1, every=0.05)
