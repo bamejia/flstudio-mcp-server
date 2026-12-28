@@ -586,7 +586,7 @@ def fl_main_window():
 
 WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT, WM_TIMER = 13, 14, 0x12, 0x113
 ESC_PRESSED, ACTION_ENDED = 0x8000, 0x8001  # (WM_APP on) block_input's own messages
-ESC_WATCH = 5.0  # seconds after an action in which the user's Esc still counts (tools often follow each other)
+ESC_WATCH = 2.0  # seconds: an Esc this soon after an action counts if the next one blocks the input by then
 HOOK_RENEWAL = 2.0  # seconds: Windows drops a hook that answers too late without telling, so they're set anew
 RELEASES = {0x101, 0x105, 0x202, 0x205, 0x208, 0x20C}  # WM_(SYS)KEYUP, WM_L/R/M/XBUTTONUP
 INJECTED = {WH_KEYBOARD_LL: (8, 0x10), WH_MOUSE_LL: (12, 1)}  # where a hook's event has its flags, and the bit
@@ -608,30 +608,32 @@ kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 
 def block_input(ready, released, ended, stops):
     """Thread body: swallow the user's mouse and keyboard until released (an Event) is set, and set it when they
-    press Esc. After ACTION_ENDED (answered with ended, an Event) it only watches for Esc, ESC_WATCH seconds or until
-    WM_QUIT. The first Esc is noted for every process (note_stop); one during the action sets stop_pressed (if
-    stops) and is swallowed. ready: a queue that gets (thread id, whether both hooks are in). Injected events (the
-    tools' own) pass, and so do key and button releases, so nothing stays held down. Windows drops the hooks if
-    the process ends."""
+    press Esc: that one is swallowed, noted for every process (note_stop) and sets stop_pressed (if stops). After
+    ACTION_ENDED (answered with ended, an Event) it only watches for Esc, for ESC_WATCH seconds or until WM_QUIT (the
+    next action blocks the input now): an Esc in such a short gap is noted then, any other is the user's own.
+    ready: a queue that gets (thread id, whether both hooks are in). Injected events (the tools' own) pass, and so do
+    key and button releases, so nothing stays held down. Windows drops the hooks if the process ends."""
     thread_id = kernel32.GetCurrentThreadId()
-    esc_held = stopped = False
+    esc_held = stopped = esc_in_gap = False
 
     def swallow(kind, message, event):
         """Whether to drop this event of the user's"""
-        nonlocal esc_held, stopped
+        nonlocal esc_held, stopped, esc_in_gap
         locked = not released.is_set()
         if kind == WH_KEYBOARD_LL and wintypes.DWORD.from_address(event).value == VK_ESCAPE:
             if message in RELEASES:
                 esc_held = False
             elif esc_held:  # its repeats
                 return True
-            elif not stopped:
-                stopped, esc_held = True, locked
+            elif locked:
+                stopped = esc_held = True
                 released.set()
-                if locked and stops:
+                if stops:
                     stop_pressed.set()
                 user32.PostThreadMessageW(thread_id, ESC_PRESSED, 0, 0)  # noted once the hook has answered
-                return locked
+                return True
+            else:
+                esc_in_gap = True
         return locked and message not in RELEASES
 
     def hook(kind):
@@ -671,6 +673,8 @@ def block_input(ready, released, ended, stops):
                     hooks[kind] = set_hook(kind) or handle
                     if hooks[kind] != handle:
                         user32.UnhookWindowsHookEx(handle)
+        if esc_in_gap and message.message == WM_QUIT:
+            note_stop()
     finally:
         for handle in filter(None, hooks.values()):
             user32.UnhookWindowsHookEx(handle)
@@ -681,7 +685,8 @@ _esc_watch = None  # (thread, its id) of the last block_input, which may still w
 def input_blocked(warnings, stops=True):
     """Block the user's mouse and keyboard until the action ends (the tools' own input passes), so
     nothing they press lands in FL. Their Esc gives them back at once and stops the action
-    (StoppedByUser) at its next step; for ESC_WATCH seconds after it, their Esc stops what comes next.
+    (StoppedByUser) at its next step. While their input is free their Esc stops nothing, unless the next
+    action blocks it within ESC_WATCH seconds: then that one doesn't start.
     stops: False around what puts things back: Esc gives the input back and stops only what comes next."""
     global _esc_watch
     refuse_if_stopped()
@@ -697,8 +702,10 @@ def input_blocked(warnings, stops=True):
         warnings.append("Couldn't block your mouse and keyboard while FL had the focus (Esc won't stop it).")
     if _esc_watch and _esc_watch[0].is_alive():  # this one sees Esc now
         user32.PostThreadMessageW(_esc_watch[1], WM_QUIT, 0, 0)
+        _esc_watch[0].join(1.0)  # (an Esc in the gap is noted by then)
     try:
         try:
+            refuse_if_stopped()
             yield
         finally:
             released.set()  # (also if the thread can't end)
