@@ -2076,7 +2076,7 @@ def place_pattern(pattern: str, bar: float, track: str = "1"):
 
 # Zoomed far out, the few pixels of a 16th step can all still show the clip that ends where it starts:
 # then the playlist is zoomed in until a step is this many pixels wide
-CLIP_STEP_PX = 12
+CLIP_STEP_PX = 24
 
 def draw_spot(view, ticks, y):
     """The x near a time, on empty grid at y, where FL's draw tool starts a clip at that time (it takes the
@@ -2158,8 +2158,12 @@ def place_audio(clip: str, bar: float, track: str = "1"):
             warnings += rack_filter_back(rack, name)
     return with_warnings({"channel": name, "clip": clip_text(placed, view.ppq, view.bars)}, warnings)
 
+# FL's hint names a clip up to 2 px past its end, where a right-click doesn't delete it
+CLIP_END_PX = 3
+
 def clip_spot(view, ticks):
-    """(x, y, clip) where FL's hint shows the clip covering a time on view's track, as clip_at, or None"""
+    """(x, y, clip) where a right-click deletes the clip covering a time on view's track (clip as clip_at), or
+    None: no clip, or it's too narrow at this zoom"""
     # Half a 16th step in, then closer to the time: the clip can end soon after it
     for part in (8, 16, 32, 96):
         x = view.x_at(ticks + view.ppq // part)
@@ -2167,7 +2171,9 @@ def clip_spot(view, ticks):
         for y in (view.row_low(), view.row()[0] + round(3 * window_scale(view.form))):
             clip = view.clip_at(x, y)
             if clip and clip[0] <= ticks < sum(clip):
-                return x, y, clip
+                inside = min(x, round(view.x_of(sum(clip))) - CLIP_END_PX)
+                if inside == x or (inside > view.x_of(clip[0]) and view.clip_at(inside, y) == clip):
+                    return inside, y, clip
     return None
 
 def delete_clip(bar: float, track: str):
