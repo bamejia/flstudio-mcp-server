@@ -37,7 +37,8 @@ from fl_bridge import (CC_TEMPO_LSB, CC_TEMPO_MSB, CC_TEMPO_REPLY_LSB, CC_TEMPO_
                        screen_colors, send, tempo_replies, type_text, uncovered, window_dpi, window_rect,
                        window_title, mouse_parked, fl_is_in_front, ask_before_sound, stop_if_asked,
                        stop_later, close_window, exporting, file_name_box, foreground_window,
-                       press_button, refuse_if_exporting, set_text, turn_wheel, no_reply, in_view)
+                       press_button, refuse_if_exporting, set_text, turn_wheel, no_reply, in_view,
+                       STOP_FILE, STOPPED, input_blocked, refuse_if_stopped)
 
 
 def list_midi_ports():
@@ -833,6 +834,11 @@ def set_permissions(mouse: bool | None = None, focus: bool | None = None):
     on). Saved until changed; tools refuse what's off. Returns both.
     """
     return save_permissions(mouse=mouse, focus=focus)
+
+def resume():
+    """After the user's Esc every FL tool refuses to work: allow them again. Only once the user says to continue."""
+    STOP_FILE.unlink(missing_ok=True)
+    return "resumed"
 
 def plugin_args(channel, track, slot):
     """Request args for a channel's plugin, or the effect in a mixer track's slot"""
@@ -2866,9 +2872,19 @@ def steps_since(start):
 def undo_through(marker, start, limit=UNDO_CAP):
     """Undo back through a named undo point (start: save_undo's reply); returns the steps taken.
     Counted from FL's history length while it can (steps_since); else FL's hint names each
-    undone entry ("Undone: <name>"), read with the mouse parked off FL, and the walk stops at a
-    hint that isn't an undo message or after limit steps: then everything is redone and it
-    raises (it never undoes past what it can see)."""
+    undone entry ("Undone: <name>"), read with the mouse parked off FL and the user's input blocked,
+    and the walk stops at a hint that isn't an undo message or after limit steps: then everything is
+    redone and it raises (it never undoes past what it can see)."""
+    def undone():
+        """FL's hint after an undo step. The mouse over FL can replace it: then that step is redone and undone again"""
+        hint = fl_request("hint")["hint"]
+        for _ in range(3):
+            if hint.startswith("Undone: "):
+                break
+            move_history(1, undo=False)
+            move_history(1, undo=True)
+            hint = fl_request("hint")["hint"]
+        return hint
     count = steps_since(start)
     if count is not None and 1 <= count <= limit:
         move_history(count, undo=True)
@@ -2878,10 +2894,10 @@ def undo_through(marker, start, limit=UNDO_CAP):
             raise FLStudioError(f"Undoing {count} step(s) didn't reach {marker!r} ({hint}); redone.")
         return count
     hint, steps = "", 0
-    with mouse_parked():
+    with input_blocked([], stops=False), mouse_parked():
         for steps in range(1, limit + 1):
             move_history(1, undo=True)
-            hint = fl_request("hint")["hint"]
+            hint = undone()
             if hint == f"Undone: {marker}":
                 return steps
             if not hint.startswith("Undone: "):
@@ -3452,7 +3468,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
     if steps is None:
         try:
             steps = undo_through(UNDO_MARKER, undo_start)
-        except FLStudioError:
+        except (FLStudioError, StoppedByUser):
             steps = None  # the clip stands; how many undo steps it took is unknown
         else:
             move_history(steps, undo=False)
@@ -5304,15 +5320,15 @@ def after_reload():
     """Run by reload_server after reloading this module: also reload the FL script's request handlers"""
     try:
         return fl_request("reload_handlers", timeout=5.0)
-    except FLStudioError as e:
+    except (FLStudioError, StoppedByUser) as e:
         return f"FL Studio handlers not reloaded: {e}"
 
 TOOLS = [
     list_midi_ports, play, pause, stop, record, change_tempo, get_tempo, get_fl_log,
     get_pattern_names, get_channel_names, get_channel, get_pattern, get_all_patterns, get_notes, add_notes,
     remove_notes, replace_notes, undo, redo, save,
-    set_permissions, get_mixer_track, get_plugin_params, set_plugin_param, change_preset, set_channel, set_mixer_track,
-    set_pattern, set_playlist_track, get_playlist, place_pattern, place_audio, delete_clip, arrangement,
+    set_permissions, resume, get_mixer_track, get_plugin_params, set_plugin_param, change_preset, set_channel,
+    set_mixer_track, set_pattern, set_playlist_track, get_playlist, place_pattern, place_audio, delete_clip, arrangement,
     song_markers, record_automation, automation_clip, instrument_track, add_instrument, add_sample, add_effect,
     move_effect, remove_effect, sidechain, send_melody, send_midi_note, export_audio, measure_audio,
 ]
@@ -5321,13 +5337,31 @@ TOOLS = [
 for _tool in TOOLS:
     _tool.__doc__ = inspect.cleandoc(_tool.__doc__ or "")
 
+AFTER_ESC = {resume, set_permissions, pause, stop}  # what still works after the user's Esc
+
+def heeding_esc(tool):
+    """The tool, refusing after the user's Esc until resume; if Esc came while it ran, its error or result says so"""
+    @functools.wraps(tool)
+    def run(*args, **kwargs):
+        refuse_if_stopped()
+        try:
+            result = tool(*args, **kwargs)
+        except Exception as error:
+            if STOP_FILE.exists() and STOPPED not in str(error):
+                raise FLStudioError(f"{error} {STOPPED}") from error
+            raise
+        return with_warnings(result, [STOPPED] if STOP_FILE.exists() else [])
+    return tool if tool in AFTER_ESC else run
+
 def one_block(tool):
     """The tool as the MCP server runs it: a result that isn't text is sent as one line of JSON.
     FastMCP would send a list as one text block per item (Claude shows them run together, so
     channel names merged) and a dict as indented JSON (more tokens)."""
+    call = heeding_esc(tool)
+
     @functools.wraps(tool)
     def run(*args, **kwargs):
-        result = tool(*args, **kwargs)
+        result = call(*args, **kwargs)
         if result is None or isinstance(result, str):
             return result
         return json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=str)
