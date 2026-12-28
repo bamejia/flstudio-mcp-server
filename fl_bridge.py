@@ -568,7 +568,6 @@ def fl_main_window():
             or (unowned or windows)[0][0])
     return main, {hwnd for hwnd, _ in windows}
 
-INPUT_BLOCK_SECONDS = 10.0  # at most: then the user has the mouse and keyboard back, whatever happens
 WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT = 13, 14, 0x12
 RELEASES = {0x101, 0x105, 0x202, 0x205, 0x208, 0x20C}  # WM_(SYS)KEYUP, WM_L/R/M/XBUTTONUP
 INJECTED = {WH_KEYBOARD_LL: (8, 0x10), WH_MOUSE_LL: (12, 1)}  # where a hook's event has its flags, and the bit
@@ -578,8 +577,6 @@ user32.SetWindowsHookExW.restype = wintypes.HHOOK
 user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
 user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
 user32.CallNextHookEx.restype = ctypes.c_ssize_t
-user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
-user32.SetTimer.restype = ctypes.c_size_t
 user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
 user32.PeekMessageW.argtypes = user32.GetMessageW.argtypes + [wintypes.UINT]
 user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
@@ -588,28 +585,27 @@ user32.GetAsyncKeyState.restype = ctypes.c_short
 kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 
-def block_input(ready, seconds):
-    """Thread body: swallow the user's mouse and keyboard for seconds at most, and set stop_pressed
-    when they press Esc (which also gives their input back at once), until it gets WM_QUIT.
-    ready: a queue that gets (thread id, whether both hooks are in). Injected events (the tools'
-    own) pass, and so do key and button releases, so nothing stays held down. Windows drops the
-    hooks if the process ends."""
-    end = time.monotonic() + seconds
-    stopped = esc_held = False
+def block_input(ready, released):
+    """Thread body: swallow the user's mouse and keyboard until released (an Event) is set, and set
+    it and stop_pressed when they press Esc; ends when it gets WM_QUIT. ready: a queue that gets
+    (thread id, whether both hooks are in). Injected events (the tools' own) pass, and so do key
+    and button releases, so nothing stays held down. Windows drops the hooks if the process ends."""
+    esc_held = False
 
     def swallow(kind, message, event):
         """Whether to drop this event of the user's"""
-        nonlocal end, stopped, esc_held
+        nonlocal esc_held
         if kind == WH_KEYBOARD_LL and wintypes.DWORD.from_address(event).value == VK_ESCAPE:
             if message in RELEASES:
                 esc_held = False
             elif esc_held:  # its repeats
                 return True
-            elif not stopped:
-                stopped, esc_held, end = True, True, 0
+            elif not released.is_set():
+                esc_held = True
+                released.set()
                 stop_pressed.set()
                 return True
-        return time.monotonic() < end and message not in RELEASES
+        return not released.is_set() and message not in RELEASES
 
     def hook(kind):
         offset, bit = INJECTED[kind]
@@ -626,25 +622,22 @@ def block_input(ready, seconds):
     hooks = [user32.SetWindowsHookExW(kind, proc, kernel32.GetModuleHandleW(None), 0) for kind, proc in procs.items()]
     try:
         ready.put((kernel32.GetCurrentThreadId(), all(hooks)))
-        if all(hooks) and user32.SetTimer(None, 0, int(seconds * 1000), None):
-            while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:  # runs the hooks; 0: WM_QUIT
-                if hooks[1]:  # the timer's: the mouse is free; the keyboard hook stays for Esc
-                    user32.UnhookWindowsHookEx(hooks[1])
-                    hooks[1] = None
+        while all(hooks) and user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:  # runs the hooks; 0: WM_QUIT
+            pass
     finally:
         for handle in filter(None, hooks):
             user32.UnhookWindowsHookEx(handle)
 
 @contextlib.contextmanager
-def input_blocked(warnings, seconds=INPUT_BLOCK_SECONDS):
-    """Block the user's mouse and keyboard meanwhile (the tools' own input passes), so nothing they
-    press lands in FL; for seconds at most, then they work again even if the action goes on. Their
-    Esc stops the action (StoppedByUser) at its next step at any time, also after that."""
+def input_blocked(warnings):
+    """Block the user's mouse and keyboard until the action ends (the tools' own input passes), so
+    nothing they press lands in FL. Their Esc gives them back at once and stops the action
+    (StoppedByUser) at its next step."""
     held_until = time.monotonic() + 1.0  # let the user finish a click or key press first
     while any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in range(1, 255)) and time.monotonic() < held_until:
         time.sleep(0.02)
-    ready = queue.Queue()
-    thread = threading.Thread(target=block_input, args=(ready, seconds), daemon=True)
+    ready, released = queue.Queue(), threading.Event()
+    thread = threading.Thread(target=block_input, args=(ready, released), daemon=True)
     thread.start()
     thread_id, blocked = ready.get()
     if not blocked:
@@ -653,6 +646,7 @@ def input_blocked(warnings, seconds=INPUT_BLOCK_SECONDS):
         try:
             yield
         finally:
+            released.set()  # (also if the thread can't end)
             user32.PostThreadMessageW(thread_id, WM_QUIT, 0, 0)
             thread.join(1.0)
         stop_if_asked(held=True)  # (what's being put back around it still is)
@@ -661,7 +655,7 @@ def input_blocked(warnings, seconds=INPUT_BLOCK_SECONDS):
 
 @contextlib.contextmanager
 def focus_kept(window_warnings):
-    """Block the user's input meanwhile (input_blocked: some seconds at most; their Esc stops it).
+    """Block the user's input meanwhile (input_blocked; their Esc stops it).
     Afterwards, if FL Studio is in front, hand focus back to the window the user was in
     (any app) and slot FL back under the window that was just above it, so every window
     ends up in the same stacking order as before; minimize FL again if it was. Problems
