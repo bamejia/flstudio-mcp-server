@@ -13,6 +13,7 @@ import math
 import os
 import re
 import sys
+import time
 
 import channels
 import device
@@ -499,9 +500,9 @@ def rgb(color):
     return color & 0xFFFFFF  # FL may report an alpha byte too
 
 def set_db(set_volume, get_db, db):
-    """Set a fader to read db dB. FL's fader curve isn't documented, so bisect it."""
+    """Set a fader to read db dB. FL's fader curve isn't documented, so bisect it (it has 12,800 steps)."""
     low, high = 0.0, 1.0
-    for _ in range(24):
+    for _ in range(16):
         middle = (low + high) / 2
         set_volume(middle)
         if get_db() < db:
@@ -509,6 +510,17 @@ def set_db(set_volume, get_db, db):
         else:
             high = middle
     set_volume(high)
+
+def set_in_mixer(put, get, value, near=5e-5):
+    """put(value) and wait until get() tells it: FL 2026 changes the mixer's volume, pan, separation and mix
+    levels with its next audio buffer (~10 ms), FL 2025 at once. near: how far off FL's rounding can put it"""
+    put(value)
+    for _ in range(100):
+        if abs(get() - value) < near:
+            return
+        time.sleep(0.003)
+    if abs(get() - value) > 0.02:
+        raise RuntimeError("FL didn't change the mixer's control (is its audio device on?)")
 
 def req_set_channel(channel, name=None, color=None, volume=None, db=None, pan=None, muted=None, solo=None,
                     mixer_track=None):
@@ -546,6 +558,19 @@ def slot_switch(t, slot, value=None):
         general.processRECEvent(event, value, midi.REC_UpdateValue | midi.REC_UpdateControl)
     return general.processRECEvent(event, 0, midi.REC_GetValue)
 
+def mixer_controls(t):
+    """(get, set) of mixer track t's volume (0-1), pan and stereo separation (-1 to 1); set waits for FL"""
+    def control(getter, setter, *near):
+        get = lambda: getter(t)
+        return get, lambda value: set_in_mixer(lambda v: setter(t, v, midi.PIM_None), get, value, *near)
+    return (control(mixer.getTrackVolume, mixer.setTrackVolume), control(mixer.getTrackPan, mixer.setTrackPan, 1e-4),
+            control(mixer.getTrackStereoSep, mixer.setTrackStereoSep, 0.01))  # (its steps are 1/64)
+
+def mix_level(t, slot):
+    """(get, set) of the mix level (0-1) of the effect in a slot of mixer track t; set waits for FL"""
+    get = lambda: mixer.getPluginMixLevel(t, slot)
+    return get, lambda value: set_in_mixer(lambda v: mixer.setPluginMixLevel(t, slot, v, midi.PIM_None), get, value)
+
 def req_set_mixer_track(track, name=None, color=None, volume=None, db=None, pan=None, sep=None, muted=None,
                         solo=None, armed=None, fx_on=None, sends=None, slot_mix=None, slot_on=None):
     t = find_mixer_track(track)
@@ -553,14 +578,15 @@ def req_set_mixer_track(track, name=None, color=None, volume=None, db=None, pan=
         mixer.setTrackName(t, name)
     if color is not None:
         mixer.setTrackColor(t, color)
+    fader, pan_knob, sep_knob = mixer_controls(t)
     if db is not None:
-        set_db(lambda v: mixer.setTrackVolume(t, v, midi.PIM_None), lambda: mixer.getTrackVolume(t, 1), db)
+        set_db(fader[1], lambda: mixer.getTrackVolume(t, 1), db)
     elif volume is not None:
-        mixer.setTrackVolume(t, volume, midi.PIM_None)
+        fader[1](min(max(volume, 0), 1))
     if pan is not None:
-        mixer.setTrackPan(t, pan, midi.PIM_None)
+        pan_knob[1](min(max(pan, -1), 1))
     if sep is not None:
-        mixer.setTrackStereoSep(t, sep, midi.PIM_None)
+        sep_knob[1](min(max(sep, -1), 1))
     if muted is not None:
         mixer.muteTrack(t, int(muted))
     if solo is not None:
@@ -578,7 +604,7 @@ def req_set_mixer_track(track, name=None, color=None, volume=None, db=None, pan=
     if sends:
         mixer.afterRoutingChanged()
     for slot, level in (slot_mix or {}).items():
-        mixer.setPluginMixLevel(t, effect_slot(t, slot), float(level), midi.PIM_None)
+        mix_level(t, effect_slot(t, slot))[1](min(max(float(level), 0), 1))
     for slot, on in (slot_on or {}).items():
         slot_switch(t, effect_slot(t, slot), int(on))
     data = req_get_mixer_track(t)
@@ -784,6 +810,8 @@ def req_automation_tick():
     points = automation["points"]
     # Done after the last point, when FL stopped, or when the position wrapped (pattern loop)
     done = tick >= points[-1][0] or tick < automation["last"] or not transport.isPlaying()
+    ppq = general.getRecPPQ()
+    early = done and max(tick, automation["last"]) < points[-1][0] - ppq / 2  # stopped, not at the end
     if tick >= points[0][0] or done:
         send_value(automation["event"], ramp_value(points, points[-1][0] if done else tick),
                    midi.REC_MIDIController & ~midi.REC_Init)
@@ -793,7 +821,7 @@ def req_automation_tick():
         if transport.isRecording():
             transport.record()
         automation.clear()
-    return {"beat": round(tick / general.getRecPPQ(), 3), "done": done}
+    return {"beat": round(tick / ppq, 3), "done": done, "early": early}
 
 def req_undo_state():
     """Undo history position: 0 = most recent action, higher = further back;
@@ -807,8 +835,15 @@ def req_save_undo(name):
 
 def req_undo_move(delta):
     """Move through the undo history: negative undoes, positive redoes (per the API
-    docs; the server checks the direction, since FL 21 swapped related functions)"""
+    docs; the server checks the direction, since FL 21 swapped related functions).
+    FL 2026 ignores it while a plugin's window has the focus, so another window has it meanwhile."""
+    plugin = next((w for w in (midi.widPluginEffect, midi.widPluginGenerator) if ui.getFocused(w)), None)
+    other = next((w for w in WINDOWS.values() if ui.getVisible(w)), None)  # (focusing a hidden window crashes FL)
+    if plugin is not None and other is not None:
+        ui.setFocused(other)
     general.undoUpDown(delta)
+    if plugin is not None and other is not None:
+        ui.setFocused(plugin)
     return True
 
 SONGLENGTH_ABSTICKS = getattr(midi, "SONGLENGTH_ABSTICKS", 2)  # setSongPos/getSongLength unit: ticks
@@ -1061,6 +1096,11 @@ def req_audio_clips():
     return [[c, channels.getChannelName(c, True)] for c in range(channels.channelCount(True))
             if channels.getChannelType(c, True) == midi.CT_AudioClip]
 
+def req_clip_channels():
+    """The indexes of the audio and automation clips' channels"""
+    return [c for c in range(channels.channelCount(True))
+            if channels.getChannelType(c, True) in (midi.CT_AudioClip, midi.CT_AutoClip)]
+
 def req_channel_window(channel, show):
     """Show or hide a channel's window. Showing an audio clip's makes the draw tool place that clip."""
     channels.showCSForm(find_channel(channel), int(show), True)
@@ -1074,18 +1114,16 @@ def req_tweak(param, value, channel=None, track=None, slot=None, restore=False):
     name = None
     if track is not None and slot is None:
         t = find_mixer_track(track)
-        controls = {
-            "volume": (lambda: mixer.getTrackVolume(t), lambda v: mixer.setTrackVolume(t, v, midi.PIM_None)),
-            "pan": (lambda: (mixer.getTrackPan(t) + 1) / 2, lambda v: mixer.setTrackPan(t, v * 2 - 1, midi.PIM_None)),
-            "sep": (lambda: (mixer.getTrackStereoSep(t) + 1) / 2,
-                    lambda v: mixer.setTrackStereoSep(t, v * 2 - 1, midi.PIM_None))}
+        fader, *knobs = mixer_controls(t)
+        # The knobs' -1 to 1 as 0-1
+        controls = dict({"volume": fader}, **{name: (lambda get=get: (get() + 1) / 2, lambda v, put=put: put(v * 2 - 1))
+                                              for name, (get, put) in zip(("pan", "sep"), knobs)})
         if param not in controls:
             raise ValueError(f"Without a slot, param is one of {list(controls)}")
         get, put = controls[param]
     elif channel is None and param == "mix":
         t = find_mixer_track(track)
-        s = effect_slot(t, slot)
-        get, put = lambda: mixer.getPluginMixLevel(t, s), lambda v: mixer.setPluginMixLevel(t, s, v, midi.PIM_None)
+        get, put = mix_level(t, effect_slot(t, slot))
     else:
         plugin = plugin_target(channel, track, slot)
         p = find_param(param, plugin)
@@ -1159,12 +1197,13 @@ def req_song_bars():
 
 ARRANGEMENT_HINT = "Current playlist arrangement: "
 
-def req_arrangement_jog(step):
+def req_arrangement_jog(step=None):
     """Switch to the next (step 1) or previous (-1) arrangement; no API names arrangements,
     but FL's hint does after a switch. Returns the new current one's name, or None when there
-    was none to switch to."""
-    ui.setHintMsg("")
-    transport.globalTransport(midi.FPT_ArrangementJog, int(step))
+    was none to switch to. FL 2026 switches only once the request is over: ask again without step."""
+    if step is not None:
+        ui.setHintMsg("")
+        transport.globalTransport(midi.FPT_ArrangementJog, int(step))
     hint = ui.getHintMsg()
     return hint[len(ARRANGEMENT_HINT):] if hint.startswith(ARRANGEMENT_HINT) else None
 
@@ -1193,6 +1232,7 @@ REQUEST_HANDLERS = {
     "toggle_markers": req_toggle_markers,
     "markers": req_markers,
     "audio_clips": req_audio_clips,
+    "clip_channels": req_clip_channels,
     "channel_window": req_channel_window,
     "tweak": req_tweak,
     "keybinds": req_keybinds,
@@ -1202,6 +1242,7 @@ REQUEST_HANDLERS = {
     "pause": req_pause,
     "stop": req_stop,
     "record": req_record,
+    "api_version": lambda: general.getVersion(),
     "undo_state": req_undo_state,
     "undo_move": req_undo_move,
     "save_undo": req_save_undo,

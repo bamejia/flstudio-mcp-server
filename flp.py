@@ -6,7 +6,7 @@ A project is two chunks: FLhd (format, channel count, ticks per beat) and FLdt, 
 events, each an id byte and a value. The id gives the value's size: below 64 one byte, below
 128 two, below 192 four, from there on as many as the count before it says. An event belongs
 to the newest pattern, channel or arrangement event before it. No official description
-exists: these facts were checked on 2885 projects saved by FL 20 to 25.
+exists: these facts were checked on 2885 projects saved by FL 20 to 25 and a test song from FL 26.
 """
 import bisect
 import math
@@ -38,7 +38,7 @@ PLAYLIST_TRACKS = 500
 # A clip: place, PATTERN_BASE, its channel or PATTERN_BASE + its pattern, length, 499 - track
 # index, group, 2 unknown bytes, flags, 4 unknown bytes, where in its content it starts and ends
 CLIP = struct.Struct("<IHHIHH2xH4x4s4x")
-CLIP_SIZES = (80, 60, 32)  # FL 25, FL 21-24, FL 20
+CLIP_SIZES = (88, 80, 60, 32)  # FL 26, FL 25, FL 21-24, FL 20
 PATTERN_BASE = 20480
 CLIP_MUTED = 0x2000
 OFF_THE_SONG = 0x7FFFFF80  # FL parks some clips here, 5 million bars in
