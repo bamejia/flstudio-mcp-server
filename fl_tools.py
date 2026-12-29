@@ -38,7 +38,8 @@ from fl_bridge import (CC_TEMPO_LSB, CC_TEMPO_MSB, CC_TEMPO_REPLY_LSB, CC_TEMPO_
                        window_title, mouse_parked, fl_is_in_front, ask_before_sound, stop_if_asked,
                        stop_later, close_window, exporting, file_name_box, foreground_window,
                        press_button, refuse_if_exporting, set_text, turn_wheel, no_reply, in_view,
-                       STOP_FILE, STOPPED, input_blocked, refuse_if_stopped)
+                       STOP_FILE, STOPPED, input_blocked, refuse_if_stopped, hide_window, mouse_spot, mouse_to, pause_asked,
+                       pause_here)
 
 
 def list_midi_ports():
@@ -1387,7 +1388,7 @@ SNAP_BUTTON = "Snap to grid"  # the playlist caption's snap button (its hint)
 # Its menu (sizes at 100% scaling; None: a separator block). Main, then the items in midi.Snap_* order
 SNAP_MENU = ("main", None, "line", "cell", None, "none", "1/6 step", "1/4 step", "1/3 step", "1/2 step", "step",
              "1/6 beat", "1/4 beat", "1/3 beat", "1/2 beat", "beat", "bar", None, "events", "markers")
-SNAP_ITEMS = {"main": -1, "none": 3, "1/6 step": 4, "1/4 step": 5, "1/3 step": 6, "1/2 step": 7, "step": 8}
+SNAP_ITEMS = {"main": -1, "none": 3, "1/6 step": 4, "1/4 step": 5, "1/3 step": 6, "1/2 step": 7, "step": 8, "1/2 beat": 12, "beat": 13}
 SNAP_NONE, SNAP_STEP = SNAP_ITEMS["none"], SNAP_ITEMS["step"]
 SNAP_MENU_SLACK = 12  # px its height may differ by (FL versions, themes) and still be read
 # FL's popup menus don't grow evenly with their scaling (measured px)
@@ -1479,19 +1480,20 @@ def view_log(message):
     except OSError:  # only a trace: never fail a tool over it
         pass
 
+GLIDE = 0.3  # s FL glides to another zoom or time (0.19-0.27 measured): a ruler read during it is wrong
+
 def zoom_view(steps):
-    """Zoom the playlist in (> 0) or out by FL's zoom steps, then wait out its animation (~0.3 s:
-    a ruler read during it is wrong)"""
+    """Zoom the playlist in (> 0) or out by FL's zoom steps and wait until it's there"""
     view_log(f"zoom {steps:+}")
     fl_request("playlist_view", zoom=steps)
-    time.sleep(0.6)
+    time.sleep(GLIDE)
 
-def scroll_view(bar):
-    """Scroll the playlist so a bar (1 = song start) is at its left edge; FL animates it too. FL
-    scrolls by bars as long as the song's first settings say (ppb), whatever the time signatures."""
+def scroll_view(bar, wait=GLIDE):
+    """Scroll the playlist so a bar (1 = song start) is at its left edge. FL scrolls by bars as long as
+    the song's first settings say (ppb), whatever the time signatures."""
     view_log(f"scroll to bar {bar}")
     fl_request("playlist_view", bar=bar)
-    time.sleep(0.5)
+    time.sleep(wait)
 
 def menu_highlight(rect):
     """(top, bottom) of an open FL popup menu's highlighted row (the dark run down its right edge),
@@ -1553,6 +1555,25 @@ def hint_at(x, y, clear=None):
         text = again
     return text
 
+NO_HINT = "..."  # in FL's hint bar until FL writes one there
+
+def fresh_hint(x, y, clear=None):
+    """The hint FL writes for (x, y), as soon as it's there (about 5 ms after the mouse): the bar gets NO_HINT
+    first, so one from before can't be taken for it. "" where FL writes none. clear: uncovered's, if given"""
+    x, y = int(x), int(y)
+    if clear is not None:
+        clear(x, y)
+    if mouse_spot() == (x, y):  # moving onto it again is no move for FL: from the pixel beside it
+        fresh_hint(x + 1, y)
+    fl_request("ui", hint=NO_HINT)
+    mouse_to(x, y)
+    text, deadline = NO_HINT, time.perf_counter() + 0.3
+    while time.perf_counter() < deadline:
+        last, text = text, fl_request("hint")["hint"].strip()
+        if text == last != NO_HINT:
+            return text
+    return "" if text == NO_HINT else text
+
 class PlaylistMouse:
     """FL in front, the playlist scrolled to a time and track, the target track renamed to
     ROW_TOKEN, covering FL windows hidden as needed; everything (zoom too) is put back on exit"""
@@ -1562,6 +1583,7 @@ class PlaylistMouse:
         self.track, self.ticks, self.pattern = track, ticks, pattern
         self.warnings = [] if warnings is None else warnings
         self.unread_steps = 0  # zoom steps sent since the ruler was last read (put_zoom_back)
+        self.edited = False  # whether the user may have changed the song during a pause (pause_point)
 
     def __enter__(self):
         require("mouse", "focus")
@@ -1613,13 +1635,16 @@ class PlaylistMouse:
         fl_request("set_playlist_track", track=self.track, name="" if default else self.name)
 
     def hint(self, x, y):
-        self.clear(x, y)
-        hover(x, y)
-        return fl_request("hint")["hint"].strip()
+        return fresh_hint(x, y, self.clear)
 
     def stable_hint(self, x, y):
-        """hint_at, read again while it's empty (as for a moment after a menu closed)"""
-        return wait_for(lambda: hint_at(x, y, self.clear), bool, 0.6, every=0.05)
+        """hint, read again while it's empty (as for a moment after a menu closed)"""
+        return wait_for(lambda: self.hint(x, y), bool, 0.6, every=0.02)
+
+    def hint_like(self, x, y, fits):
+        """stable_hint, read again for a moment while fits(hint) is False: just after a click or a menu it can
+        still be about the spot before"""
+        return wait_for(lambda: self.stable_hint(x, y), fits, 0.3, every=0.03)
 
     def x_of(self, ticks):
         """The x of a time in the grid (a tick's first pixel), from the times read on the ruler at
@@ -1658,11 +1683,11 @@ class PlaylistMouse:
         """The times (ticks, None where not a time) FL's hint shows on the ruler at xs, once three
         rounds agree (FL animates zooms and scrolls)"""
         reads = []
-        for _ in range(20):
+        for _ in range(40):
             reads.append([hint_ticks(self.hint(x, y), self.ppq, self.bars) for x in xs])
             if len(reads) >= 3 and reads[-1] == reads[-2] == reads[-3]:
                 return reads[-1]
-            time.sleep(0.1)
+            time.sleep(0.04)
         raise FLStudioError("The playlist's view kept moving (zoom or scroll).")
 
     def tick_start(self, x, seen, y, per_tick):
@@ -1806,8 +1831,29 @@ class PlaylistMouse:
             left = self.bar_left(ticks)
         if left is None:
             return self.scroll_fine(ticks)
-        scroll_view(left + 1)
-        self.per_tick()
+        scroll_view(left + 1, wait=0)
+        if not self.arrived(left):
+            time.sleep(GLIDE)
+            self.per_tick()
+            self.bar_x = self.x_of(left * self.ppb)
+
+    def arrived(self, left):
+        """Whether the view gets to where a scroll by whole bars puts it: a bar's start goes to the same x
+        each time (bar_x, read after the first scroll) and the scale stays, so two spots on the ruler tell. Then
+        that's its scale (x_of), without reading it again."""
+        if not hasattr(self, "bar_x"):
+            return False
+        start, per_tick, y = left * self.ppb, self.x_ticks[2], self.grid[1] + 8
+        width = self.grid[2] - self.grid[0]
+
+        def there(x):
+            shown = hint_ticks(self.hint(x, y), self.ppq, self.bars)
+            return shown is not None and abs(self.bar_x + (shown + 0.5 - start) * per_tick - x) <= 1.5 + per_tick / 2
+        if not wait_for(lambda: all(there(self.grid[0] + round(width * share)) for share in (0.1, 0.9)), bool, 1, every=0.01):
+            view_log(f"not where a scroll to bar {left + 1} puts it: read again")
+            return False
+        self.x_ticks = (self.bar_x, start, per_tick)
+        return True
 
     def scroll_fine(self, ticks):
         """Show a time where no whole-bar scroll can (a bar wider than the grid): zoom out, scroll
@@ -1892,10 +1938,24 @@ class PlaylistMouse:
         elif after / self.start_scale - 1 < -0.03:
             self.warnings.append("Couldn't zoom the playlist back in as far as it was.")
 
+    def zoom_out(self, px, span):
+        """Zoom out if the playlist is zoomed in closer than a span of ticks needs, so it takes fewer scrolls (with
+        less than a bar in view each takes seconds). Not below px a tick; put back on exit (put_zoom_back)"""
+        self.x_of(0)
+        now = self.x_ticks[2]
+        goal = max(px, (self.grid[2] - self.grid[0]) / min(span * 1.2, BARS_IN_VIEW * self.ppb))
+        steps = math.floor(math.log(now / goal, ZOOM_STEP))
+        if steps > 2:  # (each zoom takes a moment too)
+            self.make_room(steps, now)
+            self.zoom(-steps)
+            after = self.per_tick()
+            view_log(f"zoom out for {span} ticks: {now:.4f} -> {after:.4f} px a tick")
+
     def zoom_in(self, ticks, px):
         """Zoom in (FL's zoom steps, ZOOM_STEP each) until a span of ticks is at least px wide;
         put back on exit (put_zoom_back)"""
-        now = self.per_tick()
+        self.x_of(0)
+        now = self.x_ticks[2]
         zoomed = 0  # zoom steps taken
         while now * ticks < px:
             if zoomed >= MAX_ZOOM:
@@ -1922,16 +1982,39 @@ class PlaylistMouse:
         return self.row_y
 
     def row_again(self):
-        """row() after something that can scroll the tracks a little (FL shows a clip it makes):
-        finds the row again if its top edge isn't where it was"""
+        """row() after something that can scroll the tracks (FL shows a clip it makes, selects or moves): shows the
+        row again if its top edge isn't where it was, and finds it if it then isn't either"""
         top, _ = self.row()
-        if [track_hint(self.stable_hint(self.names_x, y))[0] == self.name for y in (top - 1, top)] != [False, True]:
-            view_log(f"the tracks moved: finding track {self.track}'s row again")
-            del self.row_y
+
+        def in_place():
+            return [track_hint(self.stable_hint(self.names_x, y))[0] == self.name for y in (top - 1, top)] == [False, True]
+        if not in_place():
             fl_request("playlist_view", track=self.track)
-            time.sleep(0.5)  # FL animates it
-            fl_request("set_playlist_track", track=self.track, name=ROW_TOKEN)
+            if not wait_for(in_place, bool, 0.5, every=0.03):  # FL glides there
+                view_log(f"the tracks moved: finding track {self.track}'s row again")
+                del self.row_y
+                fl_request("set_playlist_track", track=self.track, name=ROW_TOKEN)
         return self.row()
+
+    def pause_point(self):
+        """pause_here, if the user pressed P. All that's known of the playlist is then read again, as they may have
+        scrolled, zoomed or moved it, and self.edited is set if they may have changed the song. Returns whether it paused."""
+        if not pause_asked():
+            return False
+        before = fl_request("undo_state")
+        pause_here()
+        self.edited = self.edited or history_added(before) != 0
+        fl_request("playlist_view", track=self.track)
+        time.sleep(GLIDE)
+        form, self.grid, self.names_x = playlist_layout()
+        if form != self.form:
+            raise FLStudioError("The playlist's window was closed while the tool was paused.")
+        for known in ("x_ticks", "bar_x", "row_y", "snap_xy"):
+            self.__dict__.pop(known, None)
+        self.name = fl_request("set_playlist_track", track=self.track)["name"]
+        fl_request("set_playlist_track", track=self.track, name=ROW_TOKEN)
+        view_log(f"paused{', the song may have changed' if self.edited else ''}: track {self.track}'s row at {self.row()}")
+        return True
 
     def token_y(self):
         """A y in the target track's row (scan the names column down for the token); sets
@@ -2041,17 +2124,17 @@ def point_ticks(time_, ppq, bars):
         raise ValueError(f"Bar {time_} is before the song start (bar 1)")
     return bars.tick(time_)
 
-# The step grids, coarsest first: (snap item, parts of a step)
-SNAP_GRIDS = ((SNAP_ITEMS["step"], 1), (SNAP_ITEMS["1/2 step"], 2), (SNAP_ITEMS["1/3 step"], 3),
-              (SNAP_ITEMS["1/4 step"], 4), (SNAP_ITEMS["1/6 step"], 6))
+# The grids, coarsest first: (snap item, parts of a beat)
+SNAP_GRIDS = ((SNAP_ITEMS["beat"], 1), (SNAP_ITEMS["1/2 beat"], 2), (SNAP_ITEMS["step"], 4), (SNAP_ITEMS["1/2 step"], 8),
+              (SNAP_ITEMS["1/3 step"], 12), (SNAP_ITEMS["1/4 step"], 16), (SNAP_ITEMS["1/6 step"], 24))
 
-def point_snap(times, ppq):
-    """(midi.Snap_* mode, its cell in ticks) to place points at these times: the coarsest of step,
-    1/2, 1/3, 1/4, 1/6 step holding them all, else (SNAP_NONE, None)"""
-    step = ppq // 4
+def point_snap(times, ppq, whole_beats=True):
+    """(midi.Snap_* mode, its cell in ticks) to place points at these times: the coarsest of beat, 1/2 beat, step,
+    1/2, 1/3, 1/4, 1/6 step holding them all, else (SNAP_NONE, None). A coarser one needs less zoom.
+    whole_beats: False in a song with bars of other lengths, whose beats may not count from its start: from step then."""
     for mode, parts in SNAP_GRIDS:
-        if step % parts == 0 and all(t % (step // parts) == 0 for t in times):
-            return mode, step // parts
+        if (whole_beats or parts >= 4) and ppq % parts == 0 and all(t % (ppq // parts) == 0 for t in times):
+            return mode, ppq // parts
     return SNAP_NONE, None
 
 def tick_text(ticks, ppq, bars):
@@ -2836,6 +2919,7 @@ MAX_TICK = 6.4  # px (100%) a tick gets at FL's closest playlist zoom
 POINT_HINT = re.compile(r"^Point (\d+)/(\d+): (\S+)$")
 ZOOM_STEP = 1.169  # one of FL's playlist zoom steps (ui.horZoom, Page Up/Down) scales it by this
 MAX_ZOOM = 30  # zoom steps
+BARS_IN_VIEW = 12  # bars an automation clip is made with in view (zoom_out)
 # A segment's tension: drag its handle (halfway along, on the curve) up or down. FL's tension is
 # about time (> 0: fast first), so up raises it on a rise and lowers it on a fall. Measured at 125%:
 # a single curve is (1 - e^(-k x)) / (1 - e^(-k)) (x, y 0-1 along the segment), k = 0.0613 per px
@@ -2848,11 +2932,27 @@ CHECK_CURVES = True  # tests turn it off to look at what FL drew
 def popups():
     return fl_top_windows("TQuickPopupMenuWindow")
 
-@stop_later()  # (Escape for a menu that's fading out would go to FL's window behind it and close that)
+@stop_later()  # (Escape for a menu that's closing would go to FL's window behind it and close that)
 def menus_closed():
-    """Wait until no FL menu is open; False if one stays open. A menu fades out after a choice in it:
-    within 1 s, but in about 3 s while the monitors are off."""
-    return not wait_for(popups, lambda menus: not menus, 5)
+    """Wait until no FL menu is open; False if one stays open. After a choice in it FL has done with a menu
+    within 10 ms but shows it fading for 1 s (3 s while the monitors are off): it's hidden then."""
+    def still_open():
+        menus = popups()
+        try:
+            if menus and not fl_request("ui"):
+                for menu in menus:
+                    hide_window(menu)
+                time.sleep(0.02)  # FL writes a hint for what's under the mouse now
+                menus = popups()
+        except FLStudioError:  # FL answers nothing while a box is open: the menu fades by itself
+            pass
+        return menus
+    return not wait_for(still_open, lambda menus: not menus, 5, every=0.02)
+
+def open_menu(x, y, button="right"):
+    """Click at (x, y) and return the FL popup menus open then ([]: none came)"""
+    click(x, y, button, wait=0)
+    return wait_for(popups, bool, 1.5, every=0.01)
 
 UNDO_MARKER = "MCP automation clip"  # a named undo point before the tool's first change
 
@@ -2938,6 +3038,22 @@ def menu_keys(keys):
                         "escape": VK_ESCAPE}[key])
             time.sleep(0.15)
 
+def menu_jump(menus, vk):
+    """Home or End in the one open menu, until its highlight has moved (0.1 s at most: it can be there already):
+    keys sent through FL's API could overtake it"""
+    rect = window_rect(menus[0])
+    before = menu_highlight(rect)
+    press_keys(vk)
+    wait_for(lambda: menu_highlight(rect), lambda row: row not in (None, before), 0.1, every=0.005)
+
+def wait_for_step(before):
+    """Wait until FL's undo history has a new step since before (an undo_state reply); returns the steps added
+    (0: none within 0.3 s; None: the history is full and can't tell)"""
+    added = wait_for(lambda: history_added(before), lambda added: added != 0, 0.3, every=0.01)
+    if added is None:
+        time.sleep(0.15)
+    return added
+
 def value_text(value):
     return f"{value:.6f}".rstrip("0").rstrip(".") or "0"
 
@@ -2949,23 +3065,23 @@ def last_tweaked_item(row):
     if bar is None:
         raise FLStudioError("Couldn't find FL Studio's main menu.")
     left, top, right, bottom = bar
-    click(left + (right - left) * TOOLS_MENU_X, (top + bottom) / 2)
-    opened = wait_for(popups, bool, 1.5)
+    opened = open_menu(left + (right - left) * TOOLS_MENU_X, (top + bottom) / 2, "left")
     if len(opened) != 1:
         raise FLStudioError("FL's Tools menu didn't open.")
-    time.sleep(0.2)  # drawn
+    time.sleep(0.1)  # drawn
     tools = opened[0]
     left, top, right, bottom = window_rect(tools)
     if not any(menu_like((right - left, bottom - top), menu) for menu in TOOLS_MENUS):
         raise FLStudioError("The menu that opened isn't FL's Tools menu as expected "
                             f"({right - left}x{bottom - top} px).")
     scale = menu_scale()
-    hover(left + 60 * scale, bottom - row_middle("br"))  # Last tweaked: the last row but one
-    sub = wait_for(lambda: [p for p in popups() if p != tools], bool, 1.5)
+    # Last tweaked: the last row but one. A click opens its submenu at once, the mouse on it only after 0.3 s
+    click(left + 60 * scale, bottom - row_middle("br"), wait=0)
+    sub = wait_for(lambda: [p for p in popups() if p != tools], bool, 1.5, every=0.02)
     if len(sub) != 1:
         raise FLStudioError("FL's Last tweaked menu didn't open.")
     left, top, _, _ = window_rect(sub[0])
-    click(left + 60 * scale, top + row_middle(row))
+    click(left + 60 * scale, top + row_middle(row), wait=0)
     if not menus_closed():
         raise FLStudioError("FL's Last tweaked menu stayed open.")
 
@@ -3014,8 +3130,10 @@ def rack_filter_back(before, created=None):
             for row in dict.fromkeys(rows):
                 if below_menu(row):
                     continue
-                click(*button)
-                opened = wait_for(popups, bool, 1.5)
+                if same():
+                    break
+                listed = fl_request("rack_group")["names"]
+                opened = open_menu(*button, "left")
                 if len(opened) != 1:
                     raise FLStudioError("its filter menu didn't open")
                 time.sleep(0.2)  # drawn
@@ -3027,7 +3145,8 @@ def rack_filter_back(before, created=None):
                 click(menu[0] + MENU_ITEM_X * menu_scale(), menu[1] + round(row_middle(row)))
                 if not menus_closed():
                     close_boxes()
-                if wait_for(same, bool, 1):
+                wait_for(lambda: fl_request("rack_group")["names"], lambda names: names != listed, 0.3, every=0.02)
+                if same():
                     break
             else:
                 raise FLStudioError("no group in its filter menu matched")
@@ -3146,7 +3265,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
     clip[-1][2:] = [None, 0.0]
     segments = list(zip(clip, clip[1:]))
     # The snap the points between the ends are added on (FL places the clip's ends itself)
-    snap_mode, cell = point_snap([c[0] for c in clip[1:-1]], ppq)
+    snap_mode, cell = point_snap([c[0] for c in clip[1:-1]], ppq, whole_beats=len(bars.changes) == 1 and timing["ppb"] % ppq == 0)
     # px per tick (100%) the playlist needs: points apart enough to tell, tension handles from their
     # points, snap cells wide enough to click in (or ticks, without a snap)
     gaps = [(TENSION_GAP if a[3] else POINT_GAP) / (b[0] - a[0]) for a, b in segments]  # TENSION_GAP > POINT_GAP
@@ -3187,6 +3306,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                 """x where FL's hint names a point: mid-tick (x_mid); for the clip's last point 2 px
                 left of its tick, the clip's right edge, where the mouse can be just off the clip"""
                 return x_at(ticks) - round(2 * scale) if ticks == end_ticks else view.x_mid(ticks)
+            view.zoom_out(need * scale, end_ticks - start)
             if to:  # over any clip's header the hint is "start for length", over the grid a time
                 spacing = max(step, (end_ticks - start) // 64)
                 for ticks in range(start, end_ticks, spacing):
@@ -3199,6 +3319,8 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                     if hint_ticks(shown, ppq, bars) is None:
                         raise FLStudioError(f"Track {view.track} isn't free at {tick_text(ticks, ppq, bars)} "
                                             f"(FL's hint: {shown!r}); nothing made.")
+            if view.pause_point():
+                view.zoom_out(need * scale, end_ticks - start)
             view.zoom_in(1, need * scale)
             if len(clip) > 2:
                 view.snap(snap_mode)
@@ -3226,34 +3348,69 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
 
             # Bring it down to the track: it went on the first track free over its range
             fl_request("playlist_view")  # the playlist takes the keys
+            time.sleep(GLIDE)  # FL shows the track it's on
             view.__dict__.pop("x_ticks", None)  # in case the view moved
-            top, bottom = view.row_again()
-            head_y = top + round(3 * scale)
+            view.row_again()
             head_x = x_at(start + min(end_ticks - start, ppq) // 2)
             press_keys(VK_SHIFT, VK_C)
             time.sleep(0.15)
-            length, unmoved = end_ticks - start, fl_request("undo_state")
+
+            def on_target():
+                """Whether the clip is on the target track: looked for twice, as it could be moved past it. FL scrolls
+                to the clip when it's selected or moved out of view."""
+                for last in (False, True):
+                    try:
+                        if view.clip_at(head_x, view.row_again()[0] + round(3 * scale)) == (start, end_ticks - start):
+                            return True
+                    except FLStudioError:  # still scrolling
+                        if last:
+                            raise
+                        time.sleep(GLIDE)
+                return False
             for move in range(view.track):
-                if view.clip_at(head_x, head_y) == (start, length):
+                if on_target():
                     break
+                unmoved = fl_request("undo_state")
                 press_keys(VK_SHIFT, VK_DOWN)
-                time.sleep(0.15)
-                if move == 0 and history_added(unmoved) == 0:  # FL missed the keys: once more
+                if wait_for_step(unmoved) == 0 and move == 0:  # FL missed the keys: once more
                     fl_request("playlist_view")
                     time.sleep(0.3)
                     press_keys(VK_SHIFT, VK_C)
                     time.sleep(0.15)
             else:
                 raise FLStudioError(f"Couldn't bring the new clip to track {view.track}.")
-            top, bottom = view.row_again()  # (FL may have scrolled along with it)
-            head_y = top + round(3 * scale)
 
-            # The body under the clip's header: value 1 at its top, 0 at its bottom
-            inside, outside = head_y, min(top + round(40 * scale), bottom - 2)
-            while outside - inside > 1:
-                middle = (inside + outside) // 2
-                inside, outside = (middle, outside) if " for " in view.stable_hint(head_x, middle) else (inside, middle)
-            body_top, body_bottom = outside + 0.5, bottom - 0.5
+            body_top = body_bottom = copied = None  # copied: the value Copy value took last
+
+            def measure():
+                """Where the clip is: its row, and the body under its header (value 1 at its top, 0 at its bottom)"""
+                nonlocal top, bottom, head_y, body_top, body_bottom
+                top, bottom = view.row_again()
+                head_y = top + round(3 * scale)
+                x = x_at(start + min(end_ticks - start, ppq) // 2)
+                inside, outside = head_y, min(top + round(40 * scale), bottom - 2)
+                while outside - inside > 1:
+                    middle = (inside + outside) // 2
+                    inside, outside = (middle, outside) if " for " in view.stable_hint(x, middle) else (inside, middle)
+                body_top, body_bottom = outside + 0.5, bottom - 0.5
+
+            def pause_point():
+                """Pause between two points if the user pressed P; then the clip is looked for where it was"""
+                nonlocal copied
+                if not view.pause_point():
+                    return
+                if window_scale(view.form) != scale:
+                    raise FLStudioError("The playlist was moved to a screen with another scaling while the tool was paused.")
+                view.zoom_out(need * scale, end_ticks - start)
+                view.zoom_in(1, need * scale)
+                x = x_at(start + min(end_ticks - start, ppq) // 2)
+                if view.clip_at(x, view.row()[0] + round(3 * scale)) != (start, end_ticks - start):
+                    raise FLStudioError(f"After the pause the clip isn't on track {view.track} any more.")
+                if len(clip) > 2:
+                    view.snap(snap_mode)
+                measure()
+                copied = None  # the user may have copied something else
+            measure()
             y_of = lambda value: round(body_bottom - value * (body_bottom - body_top))
             point_hint = lambda k, n, ticks: f"Point {k}/{n}: {tick_text(ticks, ppq, bars)}"
 
@@ -3265,18 +3422,18 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                 return bool(shown) and hint_ticks(shown, ppq, bars) is None and " for " not in shown
 
             def point_menu(x, y, expected):
-                shown = view.stable_hint(x, y)
+                shown = view.hint_like(x, y, lambda shown: on_point(shown, expected))
                 if not on_point(shown, expected):
                     raise FLStudioError(f"Expected FL's hint {expected!r} at a point, got {shown!r}.")
-                click(x, y, "right")
-                if not wait_for(popups, bool, 1.5):
+                menus = open_menu(x, y)
+                if len(menus) != 1:
                     raise FLStudioError("The point's menu didn't open.")
-                time.sleep(0.1)
+                time.sleep(0.05)
+                return menus
 
-            def choose_curve(k, curve):
+            def choose_curve(menus, k, curve):
                 """In point k's open menu choose a curve (Home lands on Delete, then CURVES)"""
-                press_keys(VK_HOME)  # Home and Enter: no API
-                time.sleep(0.1)
+                menu_jump(menus, VK_HOME)  # Home and Enter: no API
                 menu_keys(["down"] * (CURVES.index(curve) + 1))
                 press_keys(VK_RETURN)
                 if not menus_closed():
@@ -3310,8 +3467,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
             level = tweaked["after"]  # FL's own value (a stepped parameter rounds)
             if len(clip) > 2:
                 for curve in ("hold", "single curve"):
-                    point_menu(point_x(end_ticks), y_of(level), point_hint(2, 2, end_ticks))
-                    choose_curve(2, curve)
+                    choose_curve(point_menu(point_x(end_ticks), y_of(level), point_hint(2, 2, end_ticks)), 2, curve)
                 x = x_at((start + end_ticks) // 2)
                 y = handle_y(2, x, y_of(level))
                 drag(x, y, y - round(10 * scale))
@@ -3323,116 +3479,112 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
             # click off the line, clear of the handle (tall in a low track): the point still lands on it
             n = 2
             for k, (ticks, *_) in enumerate(clip[1:-1], start=2):
+                pause_point()
                 y = y_of(level)
                 offs = [y_of(level - share if level > 0.5 else level + share) for share in (0.35, 0.5)]
                 off = next((o for o in offs if not view.stable_hint(point_x(ticks), o).endswith(" tension")), offs[-1])
-                x = view.aim(ticks, point_x(ticks), off)  # mid-tick: FL adds it at the tick under the mouse
+                x = spot = view.aim(ticks, point_x(ticks), off)  # mid-tick: FL adds it at the tick under the mouse
+                if cell:  # into its snap cell (a click a little before it could go to the one before): not where the point lands
+                    x = min(view.nudged(x, cell / 4), view.grid[2] - 2)
                 for again in (False, True):
-                    view.clear(x, off)
-                    hover(x, off)
-                    click(x, off, "right", held=(VK_SHIFT,))
-                    shown = view.stable_hint(x, y)
+                    view.hint(x, off)
+                    without = fl_request("undo_state")
+                    click(x, off, "right", held=(VK_SHIFT,), wait=0)
+                    wait_for_step(without)
+                    shown = view.hint_like(spot, y, lambda shown: on_point(shown, point_hint(k, n + 1, ticks)))
                     found = POINT_HINT.match(shown)
                     landed = hint_ticks(found[3], ppq, bars) if found and found[1] == str(k) else None
                     if again or landed in (None, ticks):
                         break
                     # FL put it a tick or so off: undo it, and click once more, moved by that
+                    view_log(f"point {k} landed at {landed}, not {ticks} ticks: again")
                     move_history(1, undo=True)
-                    x = view.nudged(x, ticks - landed)
+                    x, spot = (view.nudged(at, ticks - landed) for at in (x, spot))
                 n += 1
                 if not on_point(shown, point_hint(k, n, ticks)):
                     raise FLStudioError(f"Adding a point at {tick_text(ticks, ppq, bars)}: FL's hint shows {shown!r}.")
 
-            # Their values. Type in value... (the menu's last item) opens a box that takes 0-1 when
+            # Their values and curves. Type in value... (the menu's last item) opens a box that takes 0-1 when
             # FL's hint names points "Point k/n", but the control's units when it shows a value
             # there (mixer volume: dB): then set the control, Copy value (Last tweaked menu) and
-            # Paste value (the point menu's item above Type in value)
+            # Paste value (the point menu's item above Type in value). A point's curve is the segment
+            # ending at it
             typed = bool(POINT_HINT.match(view.stable_hint(point_x(start), y_of(level))))
-            copied, pasted = None, set()  # Paste value also makes a point's curve hold
             for k, (ticks, value, *_) in enumerate(clip, start=1):
-                if abs(value - level) < 1e-6:
-                    continue
-                x = point_x(ticks)
-                if typed:
-                    point_menu(x, y_of(level), point_hint(k, n, ticks))
-                    front = foreground_class()
-                    press_keys(VK_END)
-                    press_keys(VK_RETURN)
-                    if wait_for(foreground_class, lambda c: c != front, 1.5) == front:
-                        raise FLStudioError("FL's value box didn't open.")
-                    type_text(value_text(value))
-                    press_keys(VK_RETURN)
-                    wait_for(foreground_class, lambda c: c == front, 1.5)
-                else:
-                    if copied != value:
+                pause_point()
+                x, pasted = point_x(ticks), False
+                if abs(value - level) >= 1e-6:
+                    if not typed and copied != value:
                         fl_request("tweak", param=param, value=value, **args)
                         last_tweaked_item(COPY_VALUE_ROW)
                         copied = value
-                    point_menu(x, y_of(level), point_hint(k, n, ticks))
-                    press_keys(VK_END)  # End and Enter: no API
-                    time.sleep(0.1)
-                    menu_keys(["up"])
-                    press_keys(VK_RETURN)
-                    if not menus_closed():
-                        raise FLStudioError("The point's menu stayed open pasting its value.")
-                    pasted.add(k)
-                shown = view.stable_hint(x, y_of(value))
-                if not on_point(shown, point_hint(k, n, ticks)):
-                    raise FLStudioError(f"Point {k} didn't take the value {value_text(value)} (FL's hint: {shown!r}).")
+                    menus = point_menu(x, y_of(level), point_hint(k, n, ticks))
+                    if typed:
+                        front = foreground_class()
+                        press_keys(VK_END)
+                        press_keys(VK_RETURN)
+                        if wait_for(foreground_class, lambda c: c != front, 1.5, every=0.02) == front:
+                            raise FLStudioError("FL's value box didn't open.")
+                        time.sleep(0.05)
+                        type_text(value_text(value))
+                        press_keys(VK_RETURN)
+                        wait_for(foreground_class, lambda c: c == front, 1.5, every=0.02)
+                    else:
+                        menu_jump(menus, VK_END)  # End and Enter: no API
+                        menu_keys(["up"])
+                        press_keys(VK_RETURN)
+                        if not menus_closed():
+                            raise FLStudioError("The point's menu stayed open pasting its value.")
+                        pasted = True  # that makes its curve hold too
+                    shown = view.hint_like(x, y_of(value), lambda shown: on_point(shown, point_hint(k, n, ticks)))
+                    if not on_point(shown, point_hint(k, n, ticks)):
+                        raise FLStudioError(f"Point {k} didn't take the value {value_text(value)} (FL's hint: {shown!r}).")
+                curve = clip[k - 2][2] or ("single curve" if pasted else None)  # FL's default
+                if k > 1 and curve:
+                    choose_curve(point_menu(x, y_of(value), point_hint(k, n, ticks)), k, curve)
 
-            # Their curves: a point's curve is the segment ending at it (Paste value made it hold)
+            # Each segment, with both its ends done: a held one has no tension handle; the others' tensions
+            # go from 0, each handle dragged up or down (in pieces where the screen's edge is nearer; it moves
+            # along with the curve); then the linear and single curves FL drew are checked
             for k in range(2, n + 1):
-                curve = clip[k - 2][2] or ("single curve" if k in pasted else None)  # FL's default
-                if curve is None:
+                pause_point()
+                (t0, v0, curve, tension), (t1, v1) = clip[k - 2], clip[k - 1][:2]
+                # Not where a segment is too short or narrow to tell its middle
+                check = (CHECK_CURVES and curve in (None, "single curve")
+                         and abs(v1 - v0) * (body_bottom - body_top) >= 8 * scale
+                         and (t1 - t0) * view.x_ticks[2] >= TENSION_GAP * scale)
+                if not (check or tension or curve == "hold"):
                     continue
-                ticks, value = clip[k - 1][:2]
-                point_menu(point_x(ticks), y_of(value), point_hint(k, n, ticks))
-                choose_curve(k, curve)
+                x = x_at((t0 + t1) // 2)
                 if curve == "hold":
-                    # A held segment has no tension handle. A straight one has it halfway in time and
-                    # value; points close together leave it only the gap between their hint areas, so
-                    # look along the middle (as wide as TENSION_GAP), between the points
-                    t0, v0 = clip[k - 2][:2]
-                    x_at((t0 + ticks) // 2)  # in view
-                    middle, half = view.x_of((t0 + ticks) / 2), TENSION_GAP * scale / 2
+                    # A straight segment has its handle halfway in time and value; points close together leave it
+                    # only the gap between their hint areas, so look along the middle (as wide as
+                    # TENSION_GAP), between the points
+                    middle, half = view.x_of((t0 + t1) / 2), TENSION_GAP * scale / 2
                     low = max(view.x_of(t0) + 1, middle - half, view.grid[0] + 2)
-                    high = min(view.x_of(ticks) - 1, middle + half, view.grid[2] - 2)
+                    high = min(view.x_of(t1) - 1, middle + half, view.grid[2] - 2)
                     handle = f"Point {k - 1} to {k} tension"
-                    if any(view.stable_hint(x, y_of((v0 + value) / 2)) == handle
+                    if any(view.stable_hint(x, y_of((v0 + v1) / 2)) == handle
                            for x in range(math.ceil(low), math.floor(high) + 1, max(1, round(2 * scale)))):
                         raise FLStudioError(f"Point {k}'s curve didn't change to hold.")
-
-            # Their tensions, from 0: drag each handle up or down (in pieces where the screen's edge
-            # is nearer); it moves along with the curve
-            for k in range(2, n + 1):
-                (t0, v0, _, tension), (t1, v1) = clip[k - 2], clip[k - 1][:2]
-                if not tension:
+                if tension:
+                    y = handle_y(k, x, y_of((v0 + v1) / 2))
+                    sign = -1 if (tension > 0) == (v1 >= v0) else 1  # -1: up
+                    _, low, _, high = monitor_rect(x, y)
+                    left = round(abs(tension) * TENSION_PX * scale)
+                    while left > 0:
+                        room = y - low - 2 if sign < 0 else high - 3 - y
+                        if room < 5:
+                            raise FLStudioError(f"No room on screen to drag the tension between points {k - 1} and {k}.")
+                        move = min(left, room)
+                        drag(x, y, y + sign * move)
+                        left -= move
+                        if left:
+                            y = handle_y(k, x, y)
+                if not check:
                     continue
-                x = x_at((t0 + t1) // 2)
-                y = handle_y(k, x, y_of((v0 + v1) / 2))
-                sign = -1 if (tension > 0) == (v1 >= v0) else 1  # -1: up
-                _, low, _, high = monitor_rect(x, y)
-                left = round(abs(tension) * TENSION_PX * scale)
-                while left > 0:
-                    room = y - low - 2 if sign < 0 else high - 3 - y
-                    if room < 5:
-                        raise FLStudioError(f"No room on screen to drag the tension between points {k - 1} and {k}.")
-                    move = min(left, room)
-                    drag(x, y, y + sign * move)
-                    left -= move
-                    if left:
-                        y = handle_y(k, x, y)
-
-            # Check the linear and single curves FL drew: each one's middle (where its handle sits)
-            # is where its tension puts it. Not where a segment is too short or narrow to tell
-            per_tick = view.per_tick()
-            for k in range(2, n + 1 if CHECK_CURVES else 2):
-                (t0, v0, curve, tension), (t1, v1) = clip[k - 2], clip[k - 1][:2]
-                if (curve not in (None, "single curve") or abs(v1 - v0) * (body_bottom - body_top) < 8 * scale
-                        or (t1 - t0) * per_tick < TENSION_GAP * scale):
-                    continue
+                # Its middle (where its handle sits) is where its tension puts it
                 f = 1 / (1 + math.exp(-K_MAX * tension / 2))  # how far along it is halfway in time
-                x = x_at((t0 + t1) // 2)
                 view.hint(x, head_y)  # the mouse off the body, so nothing there is lit
                 seen, want = line_y(x), body_bottom - (v0 + (v1 - v0) * f) * (body_bottom - body_top)
                 if abs(seen - want) > 2.5 * scale:
@@ -3450,6 +3602,9 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                 return f" Couldn't check the channel rack's filter: {rack_error}"
         # The view's warnings say what it couldn't put back (the playlist's zoom, say)
         view_notes = "".join(" " + w for w in notes)
+        if view and view.edited:  # an undo would take the user's changes back too
+            raise FLStudioError(f"{error} The user may have changed the song during the pause, so nothing was undone: what "
+                                f"this made is still there, before their changes in FL's history.{rack_note()}{view_notes}") from error
         try:
             steps = undo_through(UNDO_MARKER, undo_start)
         except FLStudioError as undo_error:
@@ -3464,8 +3619,10 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
     warnings += rack_filter_back(rack_before, created)
     # Count its undo steps (marker included), then redo them. A redone clip has FL's name again,
     # so rename it after (a rename isn't an undo entry)
-    steps = steps_since(undo_start)
-    if steps is None:
+    steps = None if view.edited else steps_since(undo_start)
+    if view.edited:
+        warnings.append("The user may have changed the song during the pause, so the undo steps weren't counted.")
+    elif steps is None:
         try:
             steps = undo_through(UNDO_MARKER, undo_start)
         except (FLStudioError, StoppedByUser):

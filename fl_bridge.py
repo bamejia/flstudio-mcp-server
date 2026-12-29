@@ -367,6 +367,8 @@ FL_PROCESS_NAME = "fl64.exe"
 VK_CONTROL, VK_MENU, VK_Y, VK_L = 0x11, 0x12, 0x59, 0x4C
 VK_RETURN, VK_RIGHT, VK_UP, VK_ESCAPE, VK_R = 0x0D, 0x27, 0x26, 0x1B, 0x52
 VK_SHIFT, VK_DOWN, VK_HOME, VK_END = 0x10, 0x28, 0x24, 0x23
+VK_P = 0x50
+MODIFIERS = VK_SHIFT, VK_CONTROL, VK_MENU, 0x5B, 0x5C  # (the last two: Windows keys)
 KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP = 0x0001, 0x0002
 SW_RESTORE = 9
 SW_SHOWMINNOACTIVE = 7  # minimize without taking focus
@@ -606,21 +608,64 @@ user32.GetAsyncKeyState.restype = ctypes.c_short
 kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 
+TYPING_GAP = 0.4  # seconds: with another key this soon before or after it, a P is part of what the user was typing
+PAUSED_HINT = "Paused: press P in FL Studio to go on (then Esc stops it)"
+_pause_at = None  # time.monotonic() of the user's P while their input was blocked: pause_here heeds it
+_paused = threading.Event()  # their input is free until their next P in FL, which sets _go_on
+_go_on = threading.Event()
+_blocks = 0  # how many input_blocked blocks run
+_pauses, _left_at = 0, None  # pauses so far; where the user had the mouse as the last one ended (cursor_kept)
+_on_pause = []  # called as a pause begins (uncovered shows what it hid)
+
+def goes_on():
+    """Whether a P pressed now, during a pause, ends it: without Ctrl, Alt, Shift or Windows key, FL in front, and not
+    in a box of FL's (its other windows are disabled then, or it's its box for names)"""
+    return (not any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in MODIFIERS) and fl_is_in_front()
+            and class_name(user32.GetForegroundWindow()) != "TNameEditForm"
+            and bool(user32.IsWindowEnabled(fl_main_window()[0])))
+
 def block_input(ready, released, ended, stops):
     """Thread body: swallow the user's mouse and keyboard until released (an Event) is set, and set it when they
-    press Esc: that one is swallowed, noted for every process (note_stop) and sets stop_pressed (if stops). After
-    ACTION_ENDED (answered with ended, an Event) it only watches for Esc, for ESC_WATCH seconds or until WM_QUIT (the
-    next action blocks the input now): an Esc in such a short gap is noted then, any other is the user's own.
+    press Esc: that one is swallowed, noted for every process (note_stop) and sets stop_pressed (if stops). Their P
+    (if stops) asks for a pause (_pause_at), another one takes that back; while _paused only a P that goes_on is
+    swallowed. After ACTION_ENDED (answered with ended, an Event) it only watches for Esc, for ESC_WATCH seconds or
+    until WM_QUIT (the next action blocks the input now): an Esc in such a short gap is noted then, any other is the
+    user's own.
     ready: a queue that gets (thread id, whether both hooks are in). Injected events (the tools' own) pass, and so do
     key and button releases, so nothing stays held down. Windows drops the hooks if the process ends."""
     thread_id = kernel32.GetCurrentThreadId()
-    esc_held = stopped = esc_in_gap = False
+    esc_held = stopped = esc_in_gap = p_held = False
+    key_at = time.monotonic()  # the user's last key (they may be typing as this starts)
+    p_up_at = -TYPING_GAP  # when they let go of the P that paused or went on
 
     def swallow(kind, message, event):
         """Whether to drop this event of the user's"""
-        nonlocal esc_held, stopped, esc_in_gap
+        nonlocal esc_held, stopped, esc_in_gap, p_held, key_at, p_up_at
+        global _pause_at
         locked = not released.is_set()
-        if kind == WH_KEYBOARD_LL and wintypes.DWORD.from_address(event).value == VK_ESCAPE:
+        key = wintypes.DWORD.from_address(event).value if kind == WH_KEYBOARD_LL else None
+        if key == VK_P and message in RELEASES:
+            if p_held:
+                p_held, p_up_at = False, time.monotonic()
+        elif key == VK_P and (p_held or time.monotonic() - p_up_at < TYPING_GAP):  # its repeats, or a worn key's second press
+            p_held = True
+            return True
+        if locked and _paused.is_set():
+            if key == VK_P and message not in RELEASES and goes_on():
+                p_held = True
+                _paused.clear()
+                _go_on.set()
+                return True
+            return False
+        if locked and stops and key not in (None, VK_ESCAPE, *MODIFIERS) and message not in RELEASES:
+            now = time.monotonic()
+            p_held = key == VK_P
+            if p_held and now - key_at >= TYPING_GAP:
+                _pause_at = None if _pause_at else now
+            elif _pause_at and now - _pause_at < TYPING_GAP:
+                _pause_at = None
+            key_at = now
+        if key == VK_ESCAPE:
             if message in RELEASES:
                 esc_held = False
             elif esc_held:  # its repeats
@@ -681,19 +726,69 @@ def block_input(ready, released, ended, stops):
 
 _esc_watch = None  # (thread, its id) of the last block_input, which may still watch for Esc
 
+def let_go():
+    """Let the user finish a click or key press first (1 s at most)"""
+    held_until = time.monotonic() + 1.0
+    while any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in range(1, 255)) and time.monotonic() < held_until:
+        time.sleep(0.02)
+
+def pause_asked():
+    """Whether the user pressed P to pause (waits for the rest of TYPING_GAP: they may be typing)"""
+    asked = _pause_at
+    if asked:
+        time.sleep(max(0, asked + TYPING_GAP - time.monotonic()))
+    return bool(asked and _pause_at)
+
+def wait_paused():
+    """Give the user their mouse and keyboard back until they press P with FL in front"""
+    global _pause_at, _pauses, _left_at
+    main = fl_main_window()[0]
+    with contextlib.suppress(FLStudioError):  # (only a help)
+        fl_request("ui", hint=PAUSED_HINT)
+    for show in _on_pause:
+        show()
+    _pause_at = None
+    _go_on.clear()
+    _paused.set()
+    try:
+        while not _go_on.wait(0.1):
+            refuse_if_stopped()  # (by Esc in another process)
+            if not user32.IsWindow(main):
+                raise FLStudioError("FL Studio was closed while the tool was paused.")
+    finally:
+        _paused.clear()
+    _pauses, _left_at = _pauses + 1, mouse_spot()
+    let_go()
+
+def pause_here():
+    """For a long action, where it can wait: no menu or box open, nothing held down, all it knows of FL's windows
+    read again afterwards. If the user pressed P: wait_paused, then the FL window that was in front and the mouse are
+    where they were; returns whether it paused. (Other actions pause as they end.)"""
+    stop_if_asked()
+    if not _blocks or not pause_asked():
+        return False
+    front, spot = foreground_window(), mouse_spot()
+    wait_paused()
+    main, windows = fl_main_window()
+    if not focus_window(front if front in windows else main, accept=windows):
+        raise FLStudioError("Windows didn't let FL Studio come back to the front after the pause.")
+    fl_request("ui", close_menu=True, hint="")
+    if permissions()["mouse"]:
+        mouse_to(*spot)
+    return True
+
 @contextlib.contextmanager
 def input_blocked(warnings, stops=True):
     """Block the user's mouse and keyboard until the action ends (the tools' own input passes), so
     nothing they press lands in FL. Their Esc gives them back at once and stops the action
-    (StoppedByUser) at its next step. While their input is free their Esc stops nothing, unless the next
-    action blocks it within ESC_WATCH seconds: then that one doesn't start.
+    (StoppedByUser) at its next step. Their P pauses it (pause_here), at the latest here, as it ends. While their
+    input is free their Esc stops nothing, unless the next action blocks it within ESC_WATCH seconds: then that one
+    doesn't start.
     stops: False around what puts things back: Esc gives the input back and stops only what comes next."""
-    global _esc_watch
+    global _esc_watch, _blocks, _pause_at
     refuse_if_stopped()
     stops = stops and not STOP_FILE.exists()  # (there: this puts things back after a stop)
-    held_until = time.monotonic() + 1.0  # let the user finish a click or key press first
-    while any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in range(1, 255)) and time.monotonic() < held_until:
-        time.sleep(0.02)
+    let_go()
     ready, released, ended = queue.Queue(), threading.Event(), threading.Event()
     thread = threading.Thread(target=block_input, args=(ready, released, ended, stops), daemon=True)
     thread.start()
@@ -703,11 +798,17 @@ def input_blocked(warnings, stops=True):
     if _esc_watch and _esc_watch[0].is_alive():  # this one sees Esc now
         user32.PostThreadMessageW(_esc_watch[1], WM_QUIT, 0, 0)
         _esc_watch[0].join(1.0)  # (an Esc in the gap is noted by then)
+    _blocks += 1
+    if _blocks == 1:
+        _pause_at = None
     try:
         try:
             refuse_if_stopped()
             yield
+            if stops and _blocks == 1 and pause_asked():
+                wait_paused()
         finally:
+            _blocks -= 1
             released.set()  # (also if the thread can't end)
             if blocked:
                 user32.PostThreadMessageW(thread_id, ACTION_ENDED, 0, 0)
@@ -893,33 +994,39 @@ def app_window(hwnd):
     style, ex = user32.GetWindowLongW(hwnd, GWL_STYLE), user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
     return bool(((style & WS_CAPTION) == WS_CAPTION or ex & WS_EX_APPWINDOW) and not ex & WS_EX_TOOLWINDOW)
 
+TASKBAR_PREVIEW = "XamlExplorerHostIslandWindow"  # Explorer's window for them, as big as the screen (one per screen)
+
+def preview_closed(x, y, main):
+    """Close the preview of a taskbar button the user's mouse was on, if that's what covers FL at (x, y); returns
+    whether it was. The mouse goes to a part of FL it doesn't cover; that of an app with many windows can stay open
+    even then and is hidden for good (shown again it would stay; Explorer opens it anew from the next hover but one)."""
+    at = lambda px, py: user32.GetAncestor(user32.WindowFromPoint(wintypes.POINT(int(px), int(py))), GA_ROOT)
+    preview = at(x, y)
+    if class_name(preview) != TASKBAR_PREVIEW:
+        return False
+    left, top, right, bottom = window_rect(main)
+    for i, j in ((2, 2), (2, 1), (1, 2), (3, 2), (2, 3)):
+        spot = left + (right - left) * i // 4, top + (bottom - top) * j // 4
+        if at(*spot) == main:
+            mouse_to(*spot)
+            break
+    wait_until = time.monotonic() + 0.4  # it takes 0.15 s
+    while at(x, y) == preview:
+        if time.monotonic() > wait_until:
+            hide_window(preview)
+            break
+        time.sleep(0.03)
+    return True
+
 @contextlib.contextmanager
 def uncovered(target_form, warnings=None):
     """Yields clear(x, y): hides the FL forms covering target_form at (x, y). They're shown
-    again on exit; a window a plugin opens then (VOCALOID6 opens its editor) is closed and
+    again on exit and during a pause; a window a plugin opens then (VOCALOID6 opens its editor) is closed and
     noted in warnings."""
     main = fl_main_window()[0]
     hidden, open_before = [], {hwnd for hwnd, _ in fl_windows()}
 
-    def clear(x, y):
-        for _ in range(10):
-            form = form_under(int(x), int(y), main, target_form)
-            if form == target_form:
-                return
-            if form is None and not in_sight(target_form, x, y):
-                raise FLStudioError(f"FL Studio's {window_title(target_form)!r} reaches out of sight there "
-                                    f"({x:.0f}, {y:.0f}): make it smaller or move it, then try again.")
-            if form is None:
-                raise FLStudioError(f"Another app's window covers FL Studio at ({x:.0f}, {y:.0f}).")
-            if form == main:
-                break
-            user32.ShowWindow(form, SW_HIDE)
-            hidden.append(form)
-            time.sleep(0.05)
-        raise FLStudioError(f"Couldn't uncover FL Studio's {window_title(target_form)!r} at ({x:.0f}, {y:.0f}).")
-    try:
-        yield clear
-    finally:
+    def show():
         known = open_before | {hwnd for hwnd, _ in fl_windows()} | set(hidden)
         for form in reversed(hidden):
             user32.ShowWindow(form, SW_SHOWNA)
@@ -932,18 +1039,43 @@ def uncovered(target_form, warnings=None):
                     warnings.append(f"Closed {title!r}, which a plugin opened when its window was shown again"
                                     if closed else f"{title!r} opened when a plugin window was shown again "
                                     "and didn't close")
+        hidden.clear()
+
+    def clear(x, y):
+        for _ in range(10):
+            form = form_under(int(x), int(y), main, target_form)
+            if form == target_form:
+                return
+            if form is None and not in_sight(target_form, x, y):
+                raise FLStudioError(f"FL Studio's {window_title(target_form)!r} reaches out of sight there "
+                                    f"({x:.0f}, {y:.0f}): make it smaller or move it, then try again.")
+            if form is None:
+                if preview_closed(x, y, main):
+                    continue
+                raise FLStudioError(f"Another app's window covers FL Studio at ({x:.0f}, {y:.0f}).")
+            if form == main:
+                break
+            hide_window(form)
+            hidden.append(form)
+            time.sleep(0.05)
+        raise FLStudioError(f"Couldn't uncover FL Studio's {window_title(target_form)!r} at ({x:.0f}, {y:.0f}).")
+    _on_pause.append(show)
+    try:
+        yield clear
+    finally:
+        _on_pause.remove(show)
+        show()
 
 @contextlib.contextmanager
 def cursor_kept():
-    """Put the mouse cursor back where it was, unless a full-screen app opened meanwhile (the
-    cursor would jump inside a game)"""
-    point = wintypes.POINT()
-    user32.GetCursorPos(ctypes.byref(point))
+    """Put the mouse cursor back where it was (after a pause: where the user had it then), unless a full-screen
+    app opened meanwhile (the cursor would jump inside a game)"""
+    spot, pauses = mouse_spot(), _pauses
     try:
         yield
     finally:
         if not full_screen_app():
-            user32.SetCursorPos(point.x, point.y)
+            user32.SetCursorPos(*(spot if pauses == _pauses else _left_at))
 
 def park_spot():
     """A spot off FL's windows (the taskbar, else a screen corner FL doesn't cover), or None"""
@@ -1019,6 +1151,9 @@ def set_text(box, text):
 def press_button(dialog, button):
     """Press one of a Windows dialog's buttons, by its id"""
     user32.PostMessageW(dialog, WM_COMMAND, button, 0)
+
+def hide_window(hwnd):
+    user32.ShowWindow(hwnd, SW_HIDE)
 
 def close_window(hwnd):
     """Close a window as its X button does"""
@@ -1109,6 +1244,20 @@ def keys_held(keys):
         for vk in reversed(keys):
             user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
 
+def mouse_spot():
+    """Where the mouse is: (x, y)"""
+    point = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(point))
+    return point.x, point.y
+
+def mouse_to(x, y):
+    """Move the mouse to (x, y) in one step and without waiting: FL gets no position beside it (hover's
+    small moves give it one)"""
+    require("mouse", "focus")
+    require_fl_in_front()
+    user32.SetCursorPos(int(x), int(y))
+    user32.mouse_event(MOUSEEVENTF_MOVE, 0, 0, 0, 0)
+
 def turn_wheel(x, y, notches, held=()):
     """Turn the mouse wheel at (x, y) (up: notches > 0), holding the keys in held"""
     hover(x, y)  # checks permissions and that FL is in front
@@ -1117,8 +1266,8 @@ def turn_wheel(x, y, notches, held=()):
         user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, notches * WHEEL_NOTCH & 0xFFFFFFFF, 0)
         time.sleep(0.05)
 
-def click(x, y, button="left", held=()):
-    """Click at (x, y), holding the keys in held (e.g. (VK_SHIFT,)) during it"""
+def click(x, y, button="left", held=(), wait=0.1):
+    """Click at (x, y), holding the keys in held (e.g. (VK_SHIFT,)) during it; wait: seconds for FL to act on it"""
     require("mouse", "focus")
     require_fl_in_front()
     down, up = ((MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP) if button == "left"
@@ -1128,7 +1277,7 @@ def click(x, y, button="left", held=()):
         user32.mouse_event(down, 0, 0, 0, 0)
         time.sleep(0.03)
         user32.mouse_event(up, 0, 0, 0, 0)
-    time.sleep(0.1)
+    time.sleep(wait)
 
 def drag(x, y, to_y):
     """Left-drag from (x, y) straight up or down to to_y, in small moves (FL follows each one)"""
