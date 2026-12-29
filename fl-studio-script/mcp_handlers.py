@@ -522,6 +522,42 @@ def set_in_mixer(put, get, value, near=5e-5):
     if abs(get() - value) > 0.02:
         raise RuntimeError("FL didn't change the mixer's control (is its audio device on?)")
 
+if "solo_mutes" not in globals():  # (kept when the server reloads this file)
+    solo_mutes = {}  # module -> (the track or channel a request soloed, what was muted before)
+
+def switch_solo(module, kind, i, on, every, *all_groups):
+    """Solo track or channel i of an FL module, or end its solo; every: the indexes there are. FL then unmutes all
+    of them, so what was muted before the solo is muted again."""
+    def call(verb, index, *args):
+        return getattr(module, verb.format(kind))(index, *args, *all_groups)
+
+    def muted():
+        return [other for other in every if call("is{}Muted", other)]
+
+    def settle():
+        """The mixer mutes with its next audio buffers, and a solo meanwhile mixes them up: wait until nothing
+        has changed for 50 ms"""
+        now, since = muted(), time.perf_counter()
+        end = since + 0.3
+        while module is mixer and time.perf_counter() < min(since + 0.05, end):
+            time.sleep(0.003)
+            if muted() != now:
+                now, since = muted(), time.perf_counter()
+    soloed = [other for other in every if call("is{}Solo", other)]
+    if on == (i in soloed):
+        return
+    first, before = solo_mutes.pop(module.__name__, (None, []))
+    if on:  # from one solo to the next, the mutes from before the first one stay
+        if first not in soloed:
+            before = [] if soloed else muted()
+        solo_mutes[module.__name__] = i, before
+    call("solo{}", i, int(on))
+    settle()
+    if not on and first == i:
+        for other in before:
+            call("mute{}", other, 1)
+        settle()
+
 def req_set_channel(channel, name=None, color=None, volume=None, db=None, pan=None, muted=None, solo=None,
                     mixer_track=None):
     c = find_channel(channel)
@@ -539,7 +575,7 @@ def req_set_channel(channel, name=None, color=None, volume=None, db=None, pan=No
     if muted is not None:
         channels.muteChannel(c, int(muted), True)
     if solo is not None:
-        channels.soloChannel(c, int(solo), True)
+        switch_solo(channels, "Channel", c, solo, range(channels.channelCount(True)), True)
     if mixer_track is not None:
         channels.setTargetFxTrack(c, find_mixer_track(mixer_track), True)
     return dict(channel_data(c, ("info", "mixer"), 0), color=rgb(channels.getChannelColor(c, True)))
@@ -590,7 +626,7 @@ def req_set_mixer_track(track, name=None, color=None, volume=None, db=None, pan=
     if muted is not None:
         mixer.muteTrack(t, int(muted))
     if solo is not None:
-        mixer.soloTrack(t, int(solo))
+        switch_solo(mixer, "Track", t, solo, range(last_mixer_track() + 1))
     if armed is not None and bool(mixer.isTrackArmed(t)) != armed:
         mixer.armTrack(t)
     if fx_on is not None:
@@ -735,7 +771,7 @@ def req_set_playlist_track(track, name=None, color=None, muted=None, solo=None):
     if muted is not None:
         playlist.muteTrack(t, int(muted))
     if solo is not None:
-        playlist.soloTrack(t, int(solo))
+        switch_solo(playlist, "Track", t, solo, range(1, playlist.trackCount() + 1))
     return {"track": t, "name": playlist.getTrackName(t), "color": rgb(playlist.getTrackColor(t)),
             "muted": bool(playlist.isTrackMuted(t)), "solo": bool(playlist.isTrackSolo(t))}
 

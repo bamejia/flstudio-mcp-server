@@ -1132,6 +1132,7 @@ def fl_forms(cls):
     return forms
 
 WM_SETTEXT, WM_GETTEXT, WM_COMMAND = 0x000C, 0x000D, 0x0111
+WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x0200, 0x0201, 0x0202
 SMTO_ABORTIFHUNG = 0x0002
 IDOK = 1
 FILE_NAME_BOX = 1001  # the id of the name's text box in Windows' save dialog
@@ -1151,6 +1152,12 @@ def set_text(box, text):
 def press_button(dialog, button):
     """Press one of a Windows dialog's buttons, by its id"""
     user32.PostMessageW(dialog, WM_COMMAND, button, 0)
+
+def click_inside(hwnd, x, y):
+    """Click at (x, y) in a window by messages: the mouse stays where it is. Whether the window took it in."""
+    spot, reply = int(y) << 16 | int(x), ctypes.c_size_t()
+    return all([user32.SendMessageTimeoutW(hwnd, message, keys, spot, SMTO_ABORTIFHUNG, 2000, ctypes.byref(reply))
+                for message, keys in ((WM_MOUSEMOVE, 0), (WM_LBUTTONDOWN, 1), (WM_LBUTTONUP, 0))])
 
 def hide_window(hwnd):
     user32.ShowWindow(hwnd, SW_HIDE)
