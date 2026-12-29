@@ -636,16 +636,19 @@ def block_input(ready, released, ended, stops):
     thread_id = kernel32.GetCurrentThreadId()
     esc_held = stopped = esc_in_gap = p_held = False
     key_at = time.monotonic()  # the user's last key (they may be typing as this starts)
+    p_up_at = -TYPING_GAP  # when they let go of the P that paused or went on
 
     def swallow(kind, message, event):
         """Whether to drop this event of the user's"""
-        nonlocal esc_held, stopped, esc_in_gap, p_held, key_at
+        nonlocal esc_held, stopped, esc_in_gap, p_held, key_at, p_up_at
         global _pause_at
         locked = not released.is_set()
         key = wintypes.DWORD.from_address(event).value if kind == WH_KEYBOARD_LL else None
         if key == VK_P and message in RELEASES:
-            p_held = False
-        elif key == VK_P and p_held:  # its repeats
+            if p_held:
+                p_held, p_up_at = False, time.monotonic()
+        elif key == VK_P and (p_held or time.monotonic() - p_up_at < TYPING_GAP):  # its repeats, or a worn key's second press
+            p_held = True
             return True
         if locked and _paused.is_set():
             if key == VK_P and message not in RELEASES and goes_on():

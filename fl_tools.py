@@ -1938,6 +1938,19 @@ class PlaylistMouse:
         elif after / self.start_scale - 1 < -0.03:
             self.warnings.append("Couldn't zoom the playlist back in as far as it was.")
 
+    def zoom_out(self, px, span):
+        """Zoom out if the playlist is zoomed in closer than a span of ticks needs, so it takes fewer scrolls (with
+        less than a bar in view each takes seconds). Not below px a tick; put back on exit (put_zoom_back)"""
+        self.x_of(0)
+        now = self.x_ticks[2]
+        goal = max(px, (self.grid[2] - self.grid[0]) / min(span * 1.2, BARS_IN_VIEW * self.ppb))
+        steps = math.floor(math.log(now / goal, ZOOM_STEP))
+        if steps > 2:  # (each zoom takes a moment too)
+            self.make_room(steps, now)
+            self.zoom(-steps)
+            after = self.per_tick()
+            view_log(f"zoom out for {span} ticks: {now:.4f} -> {after:.4f} px a tick")
+
     def zoom_in(self, ticks, px):
         """Zoom in (FL's zoom steps, ZOOM_STEP each) until a span of ticks is at least px wide;
         put back on exit (put_zoom_back)"""
@@ -2906,6 +2919,7 @@ MAX_TICK = 6.4  # px (100%) a tick gets at FL's closest playlist zoom
 POINT_HINT = re.compile(r"^Point (\d+)/(\d+): (\S+)$")
 ZOOM_STEP = 1.169  # one of FL's playlist zoom steps (ui.horZoom, Page Up/Down) scales it by this
 MAX_ZOOM = 30  # zoom steps
+BARS_IN_VIEW = 12  # bars an automation clip is made with in view (zoom_out)
 # A segment's tension: drag its handle (halfway along, on the curve) up or down. FL's tension is
 # about time (> 0: fast first), so up raises it on a rise and lowers it on a fall. Measured at 125%:
 # a single curve is (1 - e^(-k x)) / (1 - e^(-k)) (x, y 0-1 along the segment), k = 0.0613 per px
@@ -3292,6 +3306,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                 """x where FL's hint names a point: mid-tick (x_mid); for the clip's last point 2 px
                 left of its tick, the clip's right edge, where the mouse can be just off the clip"""
                 return x_at(ticks) - round(2 * scale) if ticks == end_ticks else view.x_mid(ticks)
+            view.zoom_out(need * scale, end_ticks - start)
             if to:  # over any clip's header the hint is "start for length", over the grid a time
                 spacing = max(step, (end_ticks - start) // 64)
                 for ticks in range(start, end_ticks, spacing):
@@ -3304,7 +3319,8 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                     if hint_ticks(shown, ppq, bars) is None:
                         raise FLStudioError(f"Track {view.track} isn't free at {tick_text(ticks, ppq, bars)} "
                                             f"(FL's hint: {shown!r}); nothing made.")
-            view.pause_point()
+            if view.pause_point():
+                view.zoom_out(need * scale, end_ticks - start)
             view.zoom_in(1, need * scale)
             if len(clip) > 2:
                 view.snap(snap_mode)
@@ -3385,6 +3401,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                     return
                 if window_scale(view.form) != scale:
                     raise FLStudioError("The playlist was moved to a screen with another scaling while the tool was paused.")
+                view.zoom_out(need * scale, end_ticks - start)
                 view.zoom_in(1, need * scale)
                 x = x_at(start + min(end_ticks - start, ppq) // 2)
                 if view.clip_at(x, view.row()[0] + round(3 * scale)) != (start, end_ticks - start):
@@ -3466,15 +3483,15 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                 y = y_of(level)
                 offs = [y_of(level - share if level > 0.5 else level + share) for share in (0.35, 0.5)]
                 off = next((o for o in offs if not view.stable_hint(point_x(ticks), o).endswith(" tension")), offs[-1])
-                x = view.aim(ticks, point_x(ticks), off)  # mid-tick: FL adds it at the tick under the mouse
-                if cell:  # into its snap cell: a click a little before it could go to the one before
+                x = spot = view.aim(ticks, point_x(ticks), off)  # mid-tick: FL adds it at the tick under the mouse
+                if cell:  # into its snap cell (a click a little before it could go to the one before): not where the point lands
                     x = min(view.nudged(x, cell / 4), view.grid[2] - 2)
                 for again in (False, True):
                     view.hint(x, off)
                     without = fl_request("undo_state")
                     click(x, off, "right", held=(VK_SHIFT,), wait=0)
                     wait_for_step(without)
-                    shown = view.hint_like(x, y, lambda shown: on_point(shown, point_hint(k, n + 1, ticks)))
+                    shown = view.hint_like(spot, y, lambda shown: on_point(shown, point_hint(k, n + 1, ticks)))
                     found = POINT_HINT.match(shown)
                     landed = hint_ticks(found[3], ppq, bars) if found and found[1] == str(k) else None
                     if again or landed in (None, ticks):
@@ -3482,7 +3499,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                     # FL put it a tick or so off: undo it, and click once more, moved by that
                     view_log(f"point {k} landed at {landed}, not {ticks} ticks: again")
                     move_history(1, undo=True)
-                    x = view.nudged(x, ticks - landed)
+                    x, spot = (view.nudged(at, ticks - landed) for at in (x, spot))
                 n += 1
                 if not on_point(shown, point_hint(k, n, ticks)):
                     raise FLStudioError(f"Adding a point at {tick_text(ticks, ppq, bars)}: FL's hint shows {shown!r}.")
