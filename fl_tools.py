@@ -2157,7 +2157,7 @@ def place_pattern(pattern: str, bar: float, track: str = "1"):
     meanwhile.
     """
     require("mouse", "focus")  # before any change, so a refusal leaves FL as it was
-    timing = fl_request("playlist_view")
+    timing = fl_request("playlist_view", show=False)
     ticks = clip_ticks(bar, timing["ppq"], song_bars())
     with PlaylistMouse(track, ticks, pattern=pattern) as view:
         placed = draw_clip(view, ticks)
@@ -2224,7 +2224,7 @@ def place_audio(clip: str, bar: float, track: str = "1"):
         raise ValueError(f"Several audio clip channels match {clip!r}: { {n: clips[n] for n in found} }")
     channel, name = (found[0], clips[found[0]]) if found else (None, None)
     sample = None if found else sample_file(clip)
-    timing, rack = fl_request("playlist_view"), fl_request("rack_group")
+    timing, rack = fl_request("playlist_view", show=False), fl_request("rack_group")
     ticks = clip_ticks(bar, timing["ppq"], song_bars())
 
     def take():
@@ -2272,7 +2272,7 @@ def delete_clip(bar: float, track: str):
     number or name. Returns the deleted clip's "start for length".
     """
     require("mouse", "focus")  # before any change, so a refusal leaves FL as it was
-    timing = fl_request("playlist_view")
+    timing = fl_request("playlist_view", show=False)
     ticks = clip_ticks(bar, timing["ppq"], song_bars())
     with PlaylistMouse(track, ticks) as view:
         found = clip_spot(view, ticks)
@@ -3226,7 +3226,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
         param = {"v": "volume", "vol": "volume", "p": "pan"}.get(param.lower(), param.lower())
     plugin_param = not (track and slot is None) and param != "mix"
     require("mouse", "focus")  # before any change, so a refusal leaves FL as it was
-    timing = fl_request("playlist_view")
+    timing = fl_request("playlist_view", show=False)
     ppq, bars = timing["ppq"], song_bars()
     step = ppq // 4
     bar_ticks = lambda time_: point_ticks(time_, ppq, bars)
@@ -3422,14 +3422,17 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                 return bool(shown) and hint_ticks(shown, ppq, bars) is None and " for " not in shown
 
             def point_menu(x, y, expected):
-                shown = view.hint_like(x, y, lambda shown: on_point(shown, expected))
-                if not on_point(shown, expected):
-                    raise FLStudioError(f"Expected FL's hint {expected!r} at a point, got {shown!r}.")
-                menus = open_menu(x, y)
-                if len(menus) != 1:
-                    raise FLStudioError("The point's menu didn't open.")
-                time.sleep(0.05)
-                return menus
+                for again in (False, True):
+                    shown = view.hint_like(x, y, lambda shown: on_point(shown, expected))
+                    if not on_point(shown, expected):
+                        raise FLStudioError(f"Expected FL's hint {expected!r} at a point, got {shown!r}.")
+                    menus = open_menu(x, y)
+                    if len(menus) == 1:
+                        time.sleep(0.05)
+                        return menus
+                    view_log(f"{len(menus)} menus after a right-click on {expected}")
+                    if menus or again:  # none: FL missed the click, once more
+                        raise FLStudioError("The point's menu didn't open.")
 
             def choose_curve(menus, k, curve):
                 """In point k's open menu choose a curve (Home lands on Delete, then CURVES)"""
@@ -3529,6 +3532,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                         type_text(value_text(value))
                         press_keys(VK_RETURN)
                         wait_for(foreground_class, lambda c: c == front, 1.5, every=0.02)
+                        menus_closed()  # this menu can still be fading: it would count as the next one
                     else:
                         menu_jump(menus, VK_END)  # End and Enter: no API
                         menu_keys(["up"])
@@ -4084,17 +4088,13 @@ def add_effect(plugin: str, track: str, slot: int | None = None):
     previous = fl_request("select", mixer_track=index)
     channel = route_back = None
     try:
-        # The walk needs no focus; FL comes to the front after it, before the routing below, so
-        # a refusal leaves no undo steps
-        fl_request("select", focus="browser")
-        time.sleep(0.2)
-        walk_failed = False
-        try:
-            walk_browser(path)
-        except FLStudioError:
-            walk_failed = True  # rereading the browser (Ctrl+R, below) needs FL in front
+        # The walk comes before the routing below, so a refusal leaves no undo steps
         with fl_in_front(warnings):
-            if walk_failed:
+            fl_request("select", focus="browser")
+            time.sleep(0.2)
+            try:
+                walk_browser(path)
+            except FLStudioError:
                 # FL's browser keeps its folder list: reread it (no API) for files added since
                 fl_request("select", focus="browser")
                 time.sleep(0.2)
