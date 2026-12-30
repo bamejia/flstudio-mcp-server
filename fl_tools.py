@@ -5178,15 +5178,26 @@ SPECIAL_MARKER = re.compile(r" - (marker (loop|skip|pause)|loop|start|pattern le
 
 @contextlib.contextmanager
 def piano_roll_aside(warnings):
-    """The piano roll hidden meanwhile, so that FL's time selection is the playlist's"""
-    front, focus = foreground_window(), fl_request("piano_roll_aside")
+    """The piano roll hidden meanwhile, so that FL's time selection is the playlist's. FL can come to the front
+    as it goes and as it comes back: the user's input is blocked then, and their window gets the focus back."""
+    def focus_back(front):
+        if fl_is_in_front() and foreground_window() != front:
+            focus_window(front)
+
+    def show_again():
+        with input_blocked(warnings, stops=False):
+            front = foreground_window()
+            fl_request("piano_roll_aside", focus=focus)
+            focus_back(front)
+            fl_request("piano_roll_aside", focus=focus)  # (the second time its focus)
+            focus_back(front)
+
     with Exits() as exits:
-        if focus is not None:
-            show = (warn_if_fails, warnings, "Couldn't show the piano roll again as it was",
-                    fl_request, "piano_roll_aside")
-            exits.callback(*show, focus=focus)  # (the second time its focus)
-            exits.callback(lambda: fl_is_in_front() and foreground_window() != front and focus_window(front))
-            exits.callback(*show, focus=focus)
+        with input_blocked(warnings):
+            front, focus = foreground_window(), fl_request("piano_roll_aside")
+            if focus is not None:
+                exits.callback(warn_if_fails, warnings, "Couldn't show the piano roll again as it was", show_again)
+            focus_back(front)
         yield
 
 def read_markers(warnings):
