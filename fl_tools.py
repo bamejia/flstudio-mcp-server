@@ -35,7 +35,7 @@ from fl_bridge import (CC_TEMPO_LSB, CC_TEMPO_MSB, CC_TEMPO_REPLY_LSB, CC_TEMPO_
                        press_ctrl_alt_y, require, run_export_notes,
                        save_permissions, drag, monitor_rect, parent_window, screen_grab,
                        screen_colors, send, tempo_replies, type_text, uncovered, window_dpi, window_rect,
-                       window_title, mouse_parked, fl_is_in_front, ask_before_sound, stop_if_asked,
+                       window_title, mouse_parked, fl_is_in_front, fl_is_minimized, minimize_fl, ask_before_sound, stop_if_asked,
                        stop_later, close_window, exporting, file_name_box, foreground_window,
                        press_button, refuse_if_exporting, set_text, turn_wheel, no_reply, in_view,
                        STOP_FILE, STOPPED, input_blocked, refuse_if_stopped, hide_window, mouse_spot, mouse_to, pause_asked,
@@ -2157,7 +2157,7 @@ def place_pattern(pattern: str, bar: float, track: str = "1"):
     meanwhile.
     """
     require("mouse", "focus")  # before any change, so a refusal leaves FL as it was
-    timing = fl_request("playlist_view")
+    timing = fl_request("playlist_view", show=False)
     ticks = clip_ticks(bar, timing["ppq"], song_bars())
     with PlaylistMouse(track, ticks, pattern=pattern) as view:
         placed = draw_clip(view, ticks)
@@ -2224,7 +2224,7 @@ def place_audio(clip: str, bar: float, track: str = "1"):
         raise ValueError(f"Several audio clip channels match {clip!r}: { {n: clips[n] for n in found} }")
     channel, name = (found[0], clips[found[0]]) if found else (None, None)
     sample = None if found else sample_file(clip)
-    timing, rack = fl_request("playlist_view"), fl_request("rack_group")
+    timing, rack = fl_request("playlist_view", show=False), fl_request("rack_group")
     ticks = clip_ticks(bar, timing["ppq"], song_bars())
 
     def take():
@@ -2272,7 +2272,7 @@ def delete_clip(bar: float, track: str):
     number or name. Returns the deleted clip's "start for length".
     """
     require("mouse", "focus")  # before any change, so a refusal leaves FL as it was
-    timing = fl_request("playlist_view")
+    timing = fl_request("playlist_view", show=False)
     ticks = clip_ticks(bar, timing["ppq"], song_bars())
     with PlaylistMouse(track, ticks) as view:
         found = clip_spot(view, ticks)
@@ -3226,7 +3226,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
         param = {"v": "volume", "vol": "volume", "p": "pan"}.get(param.lower(), param.lower())
     plugin_param = not (track and slot is None) and param != "mix"
     require("mouse", "focus")  # before any change, so a refusal leaves FL as it was
-    timing = fl_request("playlist_view")
+    timing = fl_request("playlist_view", show=False)
     ppq, bars = timing["ppq"], song_bars()
     step = ppq // 4
     bar_ticks = lambda time_: point_ticks(time_, ppq, bars)
@@ -3422,14 +3422,17 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                 return bool(shown) and hint_ticks(shown, ppq, bars) is None and " for " not in shown
 
             def point_menu(x, y, expected):
-                shown = view.hint_like(x, y, lambda shown: on_point(shown, expected))
-                if not on_point(shown, expected):
-                    raise FLStudioError(f"Expected FL's hint {expected!r} at a point, got {shown!r}.")
-                menus = open_menu(x, y)
-                if len(menus) != 1:
-                    raise FLStudioError("The point's menu didn't open.")
-                time.sleep(0.05)
-                return menus
+                for again in (False, True):
+                    shown = view.hint_like(x, y, lambda shown: on_point(shown, expected))
+                    if not on_point(shown, expected):
+                        raise FLStudioError(f"Expected FL's hint {expected!r} at a point, got {shown!r}.")
+                    menus = open_menu(x, y)
+                    if len(menus) == 1:
+                        time.sleep(0.05)
+                        return menus
+                    view_log(f"{len(menus)} menus after a right-click on {expected}")
+                    if menus or again:  # none: FL missed the click, once more
+                        raise FLStudioError("The point's menu didn't open.")
 
             def choose_curve(menus, k, curve):
                 """In point k's open menu choose a curve (Home lands on Delete, then CURVES)"""
@@ -3529,6 +3532,7 @@ def automation_clip(param: str, points: list[list], channel: str = "", track: st
                         type_text(value_text(value))
                         press_keys(VK_RETURN)
                         wait_for(foreground_class, lambda c: c == front, 1.5, every=0.02)
+                        menus_closed()  # this menu can still be fading: it would count as the next one
                     else:
                         menu_jump(menus, VK_END)  # End and Enter: no API
                         menu_keys(["up"])
@@ -4084,17 +4088,13 @@ def add_effect(plugin: str, track: str, slot: int | None = None):
     previous = fl_request("select", mixer_track=index)
     channel = route_back = None
     try:
-        # The walk needs no focus; FL comes to the front after it, before the routing below, so
-        # a refusal leaves no undo steps
-        fl_request("select", focus="browser")
-        time.sleep(0.2)
-        walk_failed = False
-        try:
-            walk_browser(path)
-        except FLStudioError:
-            walk_failed = True  # rereading the browser (Ctrl+R, below) needs FL in front
+        # The walk comes before the routing below, so a refusal leaves no undo steps
         with fl_in_front(warnings):
-            if walk_failed:
+            fl_request("select", focus="browser")
+            time.sleep(0.2)
+            try:
+                walk_browser(path)
+            except FLStudioError:
                 # FL's browser keeps its folder list: reread it (no API) for files added since
                 fl_request("select", focus="browser")
                 time.sleep(0.2)
@@ -5178,15 +5178,26 @@ SPECIAL_MARKER = re.compile(r" - (marker (loop|skip|pause)|loop|start|pattern le
 
 @contextlib.contextmanager
 def piano_roll_aside(warnings):
-    """The piano roll hidden meanwhile, so that FL's time selection is the playlist's"""
-    front, focus = foreground_window(), fl_request("piano_roll_aside")
+    """The piano roll hidden meanwhile, so that FL's time selection is the playlist's. FL can come to the front
+    as it goes and as it comes back: the user's input is blocked then, and their window gets the focus back."""
+    def focus_back(front):
+        if fl_is_in_front() and foreground_window() != front:
+            focus_window(front)
+
+    def show_again():
+        with input_blocked(warnings, stops=False):
+            front = foreground_window()
+            fl_request("piano_roll_aside", focus=focus)
+            focus_back(front)
+            fl_request("piano_roll_aside", focus=focus)  # (the second time its focus)
+            focus_back(front)
+
     with Exits() as exits:
-        if focus is not None:
-            show = (warn_if_fails, warnings, "Couldn't show the piano roll again as it was",
-                    fl_request, "piano_roll_aside")
-            exits.callback(*show, focus=focus)  # (the second time its focus)
-            exits.callback(lambda: fl_is_in_front() and foreground_window() != front and focus_window(front))
-            exits.callback(*show, focus=focus)
+        with input_blocked(warnings):
+            front, focus = foreground_window(), fl_request("piano_roll_aside")
+            if focus is not None:
+                exits.callback(warn_if_fails, warnings, "Couldn't show the piano roll again as it was", show_again)
+            focus_back(front)
         yield
 
 def read_markers(warnings):
@@ -5442,6 +5453,8 @@ def begin_export(path, bars, pattern, ok, split):
         view = {"mode": "song", "selection": [song_bars().tick(bar) for bar in bar_range(bars)] if bars.strip() else []}
     warnings = []
     with Exits() as exits:
+        if fl_is_minimized():  # it opens itself while it exports, so it's minimized again only after that
+            exits.callback(warn_if_fails, warnings, "Couldn't minimize FL Studio again", minimize_fl)
         exits.enter_context(piano_roll_aside(warnings))
         before = fl_request("song_view", **view)
         exits.callback(warn_if_fails, warnings, "Couldn't put back the play mode, time selection, playhead "
@@ -5460,7 +5473,7 @@ def begin_export(path, bars, pattern, ok, split):
             exits.callback(lambda: path.exists() or replaced.rename(path))
         started = time.time()
         try:
-            with fl_in_front(warnings):
+            with fl_in_front(warnings, minimize=False):
                 if fl_request("focus_any"):
                     exits.callback(warn_if_fails, warnings, "Couldn't hide the channel rack again",
                                    fl_request, "focus_any", show=False)
