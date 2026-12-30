@@ -35,7 +35,7 @@ from fl_bridge import (CC_TEMPO_LSB, CC_TEMPO_MSB, CC_TEMPO_REPLY_LSB, CC_TEMPO_
                        press_ctrl_alt_y, require, run_export_notes,
                        save_permissions, drag, monitor_rect, parent_window, screen_grab,
                        screen_colors, send, tempo_replies, type_text, uncovered, window_dpi, window_rect,
-                       window_title, mouse_parked, fl_is_in_front, ask_before_sound, stop_if_asked,
+                       window_title, mouse_parked, fl_is_in_front, fl_is_minimized, minimize_fl, ask_before_sound, stop_if_asked,
                        stop_later, close_window, exporting, file_name_box, foreground_window,
                        press_button, refuse_if_exporting, set_text, turn_wheel, no_reply, in_view,
                        STOP_FILE, STOPPED, input_blocked, refuse_if_stopped, hide_window, mouse_spot, mouse_to, pause_asked,
@@ -5453,6 +5453,8 @@ def begin_export(path, bars, pattern, ok, split):
         view = {"mode": "song", "selection": [song_bars().tick(bar) for bar in bar_range(bars)] if bars.strip() else []}
     warnings = []
     with Exits() as exits:
+        if fl_is_minimized():  # it opens itself while it exports, so it's minimized again only after that
+            exits.callback(warn_if_fails, warnings, "Couldn't minimize FL Studio again", minimize_fl)
         exits.enter_context(piano_roll_aside(warnings))
         before = fl_request("song_view", **view)
         exits.callback(warn_if_fails, warnings, "Couldn't put back the play mode, time selection, playhead "
@@ -5471,7 +5473,7 @@ def begin_export(path, bars, pattern, ok, split):
             exits.callback(lambda: path.exists() or replaced.rename(path))
         started = time.time()
         try:
-            with fl_in_front(warnings):
+            with fl_in_front(warnings, minimize=False):
                 if fl_request("focus_any"):
                     exits.callback(warn_if_fails, warnings, "Couldn't hide the channel rack again",
                                    fl_request, "focus_any", show=False)

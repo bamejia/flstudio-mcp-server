@@ -375,6 +375,7 @@ SW_SHOWMINNOACTIVE = 7  # minimize without taking focus
 GW_HWNDPREV = 3  # the window just above, in the stacking order
 GW_OWNER = 4
 SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0004, 0x0010
+HWND_BOTTOM = 1
 GWL_EXSTYLE = -20
 WS_EX_TOPMOST = 0x0008
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -819,11 +820,12 @@ def input_blocked(warnings, stops=True):
         stop_pressed.clear()
 
 @contextlib.contextmanager
-def focus_kept(window_warnings):
+def focus_kept(window_warnings, minimize=True):
     """Block the user's input meanwhile (input_blocked; their Esc stops it).
     Afterwards, if FL Studio is in front, hand focus back to the window the user was in
     (any app) and slot FL back under the window that was just above it, so every window
-    ends up in the same stacking order as before; minimize FL again if it was. Problems
+    ends up in the same stacking order as before; minimize FL again if it was (minimize=False: it stays open
+    under all other windows then, until the caller's minimize_fl). Problems
     are appended to window_warnings. Yields (FL's main window, its window handles)."""
     require("focus")
     with input_blocked(window_warnings):
@@ -837,19 +839,29 @@ def focus_kept(window_warnings):
             # Unless the user already switched to another window meanwhile
             if previous and user32.GetForegroundWindow() in {hwnd for hwnd, _ in fl_windows()}:
                 focus_window(previous)
+                if was_minimized and not minimize:
+                    above_fl = HWND_BOTTOM
                 if above_fl and visible_window_above(target) != above_fl:
                     if not user32.SetWindowPos(target, above_fl, 0, 0, 0, 0,
                                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE):
                         error = ctypes.get_last_error()  # read before any other Windows call overwrites it
                         window_warnings.append(f"Couldn't put FL Studio back under {window_title(above_fl)!r} "
                                                f"(Windows error {error})")
-                if was_minimized:
+                if was_minimized and minimize:
                     user32.ShowWindow(target, SW_SHOWMINNOACTIVE)
 
+def fl_is_minimized():
+    return bool(user32.IsIconic(fl_main_window()[0]))
+
+def minimize_fl():
+    """Minimize FL Studio, unless the user is in it by now"""
+    if not fl_is_in_front():
+        user32.ShowWindow(fl_main_window()[0], SW_SHOWMINNOACTIVE)
+
 @contextlib.contextmanager
-def fl_in_front(window_warnings):
+def fl_in_front(window_warnings, minimize=True):
     """Bring FL Studio's main window to the front so keys reach it; afterwards as focus_kept"""
-    with focus_kept(window_warnings) as (target, fl_handles):
+    with focus_kept(window_warnings, minimize) as (target, fl_handles):
         was_minimized = bool(user32.IsIconic(target))
         if not focus_window(target, accept=fl_handles):
             raise FLStudioError("Windows didn't let FL Studio come to the front, so no keys were sent.")
