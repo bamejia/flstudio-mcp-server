@@ -1332,14 +1332,14 @@ def monitor_rect(x, y):
 # --- Full-screen apps (user, 2026-12-12) -----------------------------------------
 # While a full-screen game or other app is open on any monitor, every focus or mouse
 # action is refused (require checks): FL coming to the front, keys or clicks would
-# interrupt it. Full-screen videos (browsers, players) don't count, nor do FL Studio,
+# interrupt it. Full-screen videos (browsers, players, Discord) don't count, nor do FL Studio,
 # Claude and screensavers. Same video list as ScreenState.VideoApps in
 # AI Scripts\Claude Scripts\claude-chat-tools.ps1: keep both in step.
 # Keys and clicks also go only to FL (require_fl_in_front), so a game that opens mid-tool gets none.
 BROWSERS = {"msedge", "chrome", "firefox", "brave", "opera", "vivaldi"}
 VIDEO_PLAYERS = {"vlc", "mpc-hc", "mpc-hc64", "mpc-be", "mpc-be64", "mpv", "potplayer", "potplayermini",
                  "potplayermini64", "wmplayer", "microsoft.media.player", "plex", "video.ui", "kodi", "smplayer"}
-VIDEO_APPS = BROWSERS | VIDEO_PLAYERS
+VIDEO_APPS = BROWSERS | VIDEO_PLAYERS | {"discord"}  # Discord: streams and calls
 OWN_APPS = {FL_PROCESS_NAME.removesuffix(".exe"), "claude"}  # never what a guard protects
 FULL_SCREEN_OK_APPS = VIDEO_APPS | OWN_APPS
 QUNS_RUNNING_D3D_FULL_SCREEN = 3  # a game in exclusive full-screen mode

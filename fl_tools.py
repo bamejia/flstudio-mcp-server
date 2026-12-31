@@ -2249,6 +2249,7 @@ def place_audio(clip: str, bar: float, track: str = "1"):
 
 # FL's hint names a clip up to 2 px past its end, where a right-click doesn't delete it
 CLIP_END_PX = 3
+CLIP_ICON_PX = 24  # at 100%: the icon at a clip's left end that opens its menu, with room to spare
 
 def clip_spot(view, ticks):
     """(x, y, clip) where a right-click deletes the clip covering a time on view's track (clip as clip_at), or
@@ -2260,7 +2261,10 @@ def clip_spot(view, ticks):
         for y in (view.row_low(), view.row()[0] + round(3 * window_scale(view.form))):
             clip = view.clip_at(x, y)
             if clip and clip[0] <= ticks < sum(clip):
-                inside = min(x, round(view.x_of(sum(clip))) - CLIP_END_PX)
+                end = round(view.x_of(sum(clip))) - CLIP_END_PX
+                # Right of the menu icon at the left end of the clip's visible part: a right-click there opens its menu
+                past_icon = max(view.grid[0], round(view.x_of(clip[0]))) + round(CLIP_ICON_PX * window_scale(view.form))
+                inside = min(max(x, past_icon), end) if past_icon < end else min(x, end)
                 if inside == x or (inside > view.x_of(clip[0]) and view.clip_at(inside, y) == clip):
                     return inside, y, clip
     return None
