@@ -628,7 +628,7 @@ def goes_on():
 def block_input(ready, released, ended, stops):
     """Thread body: swallow the user's mouse and keyboard until released (an Event) is set, and set it when they
     press Esc: that one is swallowed, noted for every process (note_stop) and sets stop_pressed (if stops). Their P
-    (if stops) asks for a pause (_pause_at), another one takes that back; while _paused only a P that goes_on is
+    (if stops) asks for a pause (_pause_at; another one changes nothing); while _paused only a P that goes_on is
     swallowed. After ACTION_ENDED (answered with ended, an Event) it only watches for Esc, for ESC_WATCH seconds or
     until WM_QUIT (the next action blocks the input now): an Esc in such a short gap is noted then, any other is the
     user's own.
@@ -662,7 +662,7 @@ def block_input(ready, released, ended, stops):
             now = time.monotonic()
             p_held = key == VK_P
             if p_held and now - key_at >= TYPING_GAP:
-                _pause_at = None if _pause_at else now
+                _pause_at = _pause_at or now
             elif _pause_at and now - _pause_at < TYPING_GAP:
                 _pause_at = None
             key_at = now
